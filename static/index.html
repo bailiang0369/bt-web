@@ -31,15 +31,13 @@
   .badge.sig{color:#000;background:var(--gold);font-weight:700}
   .pred{display:flex;gap:10px;margin:8px 0;flex-wrap:wrap}
   .pred .box{flex:1;min-width:110px;background:var(--panel2);border-radius:8px;padding:8px 10px}
-  .pred .lbl{font-size:11px;color:var(--dim)}
-  .pred .val{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+  .lbl{font-size:11px;color:var(--dim)}
+  .val{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
   .bar{height:8px;background:var(--panel2);border-radius:4px;margin:6px 0;position:relative;overflow:hidden}
   .bar .fill{position:absolute;top:0;bottom:0;left:0;background:linear-gradient(90deg,#3a4150,#4a8fd4)}
-  .bar .thr-mark{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--gold)}
   .cd{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center;padding:6px 0}
   .stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
   .stats div{flex:1;min-width:86px;background:var(--panel2);border-radius:8px;padding:6px 8px;text-align:center}
-  .stats .lbl{font-size:11px;color:var(--dim)}
   .stats .num{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
   table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
   th{color:var(--dim);text-align:left;font-weight:500;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -77,24 +75,25 @@
 <div class="footer" id="foot">--</div>
 
 <script>
-// ---------- 浏览器直连币安 WS：亚秒级实时价（不占 serv00 资源） ----------
-function connect(url, onmsg){
+// ---------- 浏览器直连币安 WS：亚秒级实时价（展示用） ----------
+function connect(url, id){
+  const el = document.getElementById(id);
+  const onmsg = m => {
+    const v = parseFloat(m.b ?? m.p);
+    if (v == null || isNaN(v)) return;
+    const o = el.dataset.v ? parseFloat(el.dataset.v) : null;
+    el.textContent = v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
+    el.className = "px " + (o==null ? "" : (v>=o ? "up":"dn"));
+    el.dataset.v = v;
+  };
   const ws = new WebSocket(url);
   ws.onmessage = e => onmsg(JSON.parse(e.data));
-  ws.onclose = () => setTimeout(()=>connect(url,onmsg), 3000);
+  ws.onclose = () => setTimeout(()=>connect(url,id), 3000);
 }
-function setPx(id, v, old){
-  const el = document.getElementById(id);
-  if(v == null) return;
-  const o = el.dataset.v ? parseFloat(el.dataset.v) : null;
-  el.textContent = v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
-  el.className = "px " + (o==null ? "" : (v>=o ? "up":"dn"));
-  el.dataset.v = v;
-}
-connect("wss://stream.binance.com:9443/ws/btcusdt@bookTicker", m => setPx("p-bs", parseFloat(m.b)));
-connect("wss://stream.binance.com:9443/ws/ethusdt@bookTicker", m => setPx("p-es", parseFloat(m.b)));
-connect("wss://fstream.binance.com/ws/btcusdt@markPrice@1s",  m => setPx("p-bf", parseFloat(m.p)));
-connect("wss://fstream.binance.com/ws/ethusdt@markPrice@1s",  m => setPx("p-ef", parseFloat(m.p)));
+connect("wss://stream.binance.com:9443/ws/btcusdt@bookTicker", "p-bs");
+connect("wss://stream.binance.com:9443/ws/ethusdt@bookTicker", "p-es");
+connect("wss://fstream.binance.com/ws/btcusdt@markPrice@1s",  "p-bf");
+connect("wss://fstream.binance.com/ws/ethusdt@markPrice@1s",  "p-ef");
 
 // ---------- 工具 ----------
 const fmtT = ms => { const d = new Date(ms); const p = n => String(n).padStart(2,"0");
@@ -102,158 +101,184 @@ const fmtT = ms => { const d = new Date(ms); const p = n => String(n).padStart(2
 const fmtP = (v,d=2) => v==null ? "--" : Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
 const fmtWr = v => v==null ? "--" : (100*v).toFixed(1)+"%";
 const DIR = d => d===1 ? '<span class="up">多 ▲</span>' : '<span class="dn">空 ▼</span>';
+const $ = id => document.getElementById(id);
 
-// ---------- 倒计时 ----------
+// ---------- 倒计时（只改文本，不重建 DOM） ----------
 setInterval(()=>{
   document.querySelectorAll("[data-cd]").forEach(el=>{
     const target = +el.dataset.cd; if(!target) return;
     const s = Math.max(0, Math.ceil((target - Date.now())/1000));
-    el.textContent = `本根K结束 ${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
+    el.textContent = `${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
   });
 }, 250);
 
-// ---------- 胜率曲线 ----------
+// ---------- 卡片：结构只建一次，之后逐字段更新 ----------
+function buildCard(st){
+  const div = document.createElement("div");
+  div.className = "card"; div.id = "card-" + st.id;
+  div.innerHTML = `
+    <h2><span id="h-${st.id}">${st.label}</span>
+      <span style="display:flex;gap:6px">
+        <span class="badge sig" id="sig-${st.id}" style="display:none">信号中</span>
+        <span class="badge" id="stat-${st.id}">--</span>
+      </span></h2>
+    <div class="pred">
+      <div class="box"><div class="lbl">当前预测概率 p（&gt;0.5 看涨）</div>
+        <div class="val" id="p-${st.id}">--</div></div>
+      <div class="box"><div class="lbl">触发阈值 |p−0.5| ≥</div>
+        <div class="val">${st.thr.toFixed(5)}</div></div>
+      <div class="box"><div class="lbl">当前 |p−0.5|</div>
+        <div class="val" id="dev-${st.id}" style="color:var(--dim)">--</div></div>
+    </div>
+    <div class="bar"><div class="fill" id="fill-${st.id}" style="width:0%"></div>
+      <div class="thr-mark" style="left:50%"></div></div>
+    <div class="cd" data-cd="" id="cd-${st.id}">--:--</div>
+    <div class="card" style="background:var(--panel2)">
+      <h2>盘中实时预测（forming bar，逐点更新）
+        <span style="display:flex;gap:6px">
+          <span class="badge sig" id="lsig-${st.id}" style="display:none">阈值已过(预览)</span>
+          <span class="badge" id="lfresh-${st.id}">--</span>
+        </span></h2>
+      <div class="pred">
+        <div class="box" style="min-width:150px"><div class="lbl">实时 p（本根K未收盘）</div>
+          <div class="val" style="font-size:30px" id="lp-${st.id}">--</div>
+          <div class="lbl" id="lmeta-${st.id}">--</div></div>
+        <div class="box"><div class="lbl">实时方向</div>
+          <div class="val" id="ldir-${st.id}" style="color:var(--dim)">--</div></div>
+        <div class="box"><div class="lbl">实时价（合约）</div>
+          <div class="val" id="lpx-${st.id}">--</div></div>
+      </div>
+    </div>
+    <div class="stats">
+      <div><div class="lbl">总信号</div><div class="num" id="tot-${st.id}">0</div></div>
+      <div><div class="lbl">多 / 空</div><div class="num" id="ls-${st.id}">0 / 0</div></div>
+      <div><div class="lbl">胜率</div><div class="num" id="wr-${st.id}">--</div></div>
+      <div><div class="lbl">赔付率</div><div class="num">${st.payout}</div></div>
+    </div>
+    <canvas id="cv-${st.id}"></canvas>
+    <h2 style="margin-top:10px">当前持仓 <span class="badge" id="opn-${st.id}">0 单</span></h2>
+    <div id="openbox-${st.id}"><div class="placeholder">无持仓</div></div>
+    <h2 style="margin-top:10px">预测历史（最近 30 条）</h2>
+    <div id="histbox-${st.id}"><div class="placeholder">暂无已结算信号</div></div>`;
+  return div;
+}
+
+const STATUS_TXT = {running:"运行中", starting:"启动中", error:"异常", expired:"模型过期"};
+const STATUS_CLS = {running:"ok", starting:"", error:"err", expired:"warn"};
+
+function updateCard(st){
+  const id = st.id;
+  const statusTxt = STATUS_TXT[st.status] || st.status;
+  const stat = $("stat-"+id);
+  if (stat.textContent !== statusTxt){ stat.textContent = statusTxt; stat.className = "badge " + (STATUS_CLS[st.status]||""); }
+  const sig = $("sig-"+id); sig.style.display = st.signal ? "" : "none";
+
+  if (st.p != null){
+    const pv = st.p.toFixed(4);
+    const pEl = $("p-"+id);
+    if (pEl.textContent !== pv){ pEl.textContent = pv; pEl.style.color = st.dir ? "var(--up)" : "var(--dn)"; }
+    const dev = Math.abs(st.p-0.5).toFixed(5);
+    const dEl = $("dev-"+id);
+    if (dEl.textContent !== dev){ dEl.textContent = dev; dEl.style.color = st.signal ? "var(--gold)" : "var(--dim)"; }
+    $("fill-"+id).style.width = Math.min(100, Math.abs(st.p-0.5)*200) + "%";
+  }
+  const cd = $("cd-"+id);
+  const target = st.next_bar_close_ms || "";
+  if (cd.dataset.cd !== String(target)) cd.dataset.cd = target;
+
+  // 实时面板
+  const lv = st.live;
+  const lfresh = $("lfresh-"+id), lmeta = $("lmeta-"+id);
+  if (lv && lv.p != null){
+    const fresh = Date.now() - lv.updated_ms < 8000;
+    const ft = fresh ? "● 实时" : "● 停滞";
+    if (lfresh.textContent !== ft) lfresh.className = "badge " + (fresh ? "ok" : "warn");
+    if (lfresh.textContent !== ft) lfresh.textContent = ft;
+    const lpv = lv.p.toFixed(4);
+    const lp = $("lp-"+id);
+    if (lp.textContent !== lpv){ lp.textContent = lpv; lp.style.color = lv.dir ? "var(--up)" : "var(--dn)"; }
+    const ldir = $("ldir-"+id);
+    const dt2 = lv.dir ? "看涨 ▲" : "看跌 ▼";
+    if (ldir.textContent !== dt2){ ldir.textContent = dt2; ldir.style.color = lv.dir ? "var(--up)" : "var(--dn)"; }
+    $("lpx-"+id).textContent = fmtP(lv.px);
+    const mt = `更新 ${new Date(lv.updated_ms).toUTCString().slice(17,25)} UTC · 本根 ${lv.n_ticks||0} 点`;
+    if (lmeta.textContent !== mt) lmeta.textContent = mt;
+    $("lsig-"+id).style.display = lv.signal ? "" : "none";
+  } else {
+    const t = "WS 连接中…";
+    if (lfresh.textContent !== t) lfresh.textContent = t;
+  }
+
+  // 统计
+  const s = st.stats;
+  $("tot-"+id).textContent = s.total;
+  $("ls-"+id).textContent = s.long + " / " + s.short;
+  const wrEl = $("wr-"+id), wrt = fmtWr(s.winrate);
+  if (wrEl.textContent !== wrt){ wrEl.textContent = wrt;
+    wrEl.style.color = s.winrate==null ? "inherit" : (s.winrate>=0.544 ? "var(--up)" : "var(--dn)"); }
+
+  // 持仓/历史：仅在内容签名变化时重建 tbody
+  const openSig = (st.open||[]).map(o=>o.bar_close_ms).join(",");
+  const ob = $("openbox-"+id);
+  if (ob.dataset.sig !== openSig){
+    ob.dataset.sig = openSig;
+    $("opn-"+id).textContent = (st.open||[]).length + " 单";
+    ob.innerHTML = (st.open||[]).length ? `
+      <table><tr><th>开单时间</th><th>方向</th><th>锚定价</th><th>p</th><th>预计结算</th></tr>
+      ${(st.open||[]).map(o=>`<tr><td>${fmtT(o.bar_close_ms-60000)}</td><td>${DIR(o.dir)}</td>
+        <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("")}
+      </table>` : '<div class="placeholder">无持仓</div>';
+  }
+  const hist = st.history || [];
+  const histSig = hist.length + ":" + (hist.length ? hist[hist.length-1].settle_ms : 0);
+  const hb = $("histbox-"+id);
+  if (hb.dataset.sig !== histSig){
+    hb.dataset.sig = histSig;
+    hb.innerHTML = hist.length ? `
+      <table><tr><th>开单时间</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>
+      ${[...hist].reverse().slice(0,30).map(h=>`<tr><td>${fmtT(h.open_ms)}</td><td>${DIR(h.dir)}</td>
+        <td>${fmtP(h.anchor)}</td><td>${fmtP(h.settle_close)}</td>
+        <td>${h.win?'<span class="up">胜 ✔</span>':'<span class="dn">负 ✘</span>'}</td></tr>`).join("")}
+      </table>` : '<div class="placeholder">暂无已结算信号</div>';
+  }
+
+  drawCurve($("cv-"+id), st.roll);
+}
+
+// ---------- 滚动胜率曲线 ----------
 function drawCurve(canvas, roll){
   const ctx = canvas.getContext("2d");
   const W = canvas.width = canvas.clientWidth * devicePixelRatio;
   const H = canvas.height = canvas.clientHeight * devicePixelRatio;
   ctx.clearRect(0,0,W,H);
+  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
+  ctx.fillText("滚动20单胜率", 8*devicePixelRatio, 12*devicePixelRatio);
   if(!roll || roll.length < 2) return;
-  const xs = roll.map(r=>r.i), ys = roll.map(r=>r.wr);
-  const x0 = xs[0], x1 = xs[xs.length-1], pad = 8*devicePixelRatio;
+  const x0 = roll[0].i, x1 = roll[roll.length-1].i, pad = 8*devicePixelRatio;
   const X = i => pad + (i-x0)/(Math.max(1,x1-x0)) * (W-2*pad);
-  const Y = v => H - pad - (v-0.3)/(0.9-0.3) * (H-2*pad);   // 30%~90% 区间
-  // 50% 与平衡线参考
-  for(const [v,c,lbl] of [[0.5,"#3a4150",""],[0.544,"#e8b339","平衡线 54.4%"]]){
-    ctx.strokeStyle=c; ctx.setLineDash(v<0.6?[4,4]:[]); ctx.beginPath(); ctx.moveTo(pad,Y(v)); ctx.lineTo(W-pad,Y(v)); ctx.stroke(); ctx.setLineDash([]);
-  }
+  const Y = v => H - pad - (v-0.3)/(0.9-0.3) * (H-2*pad);
+  ctx.strokeStyle="#e8b339"; ctx.setLineDash([4,4]); ctx.beginPath();
+  ctx.moveTo(pad,Y(0.544)); ctx.lineTo(W-pad,Y(0.544)); ctx.stroke(); ctx.setLineDash([]);
   ctx.strokeStyle="#4a8fd4"; ctx.lineWidth=1.5*devicePixelRatio; ctx.beginPath();
   roll.forEach((r,k)=> k?ctx.lineTo(X(r.i),Y(r.wr)):ctx.moveTo(X(r.i),Y(r.wr)));
   ctx.stroke();
-  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
-  ctx.fillText("滚动20单胜率", pad, 12*devicePixelRatio);
 }
 
-// ---------- 实时预测面板（WS 盘中逐点） ----------
-function renderLive(st){
-  const lv = st.live;
-  if(!lv || lv.p == null) return `
-    <div class="card" style="background:var(--panel2)">
-      <h2>盘中实时预测 <span class="badge">WS 连接中…</span></h2>
-      <div class="placeholder">等待首条 kline 推送</div>
-    </div>`;
-  const fresh = Date.now() - lv.updated_ms < 8000;
-  return `
-  <div class="card" style="background:var(--panel2)">
-    <h2>盘中实时预测 <span style="display:flex;gap:6px">
-      ${lv.signal?'<span class="badge sig">阈值已过(预览)</span>':''}
-      <span class="badge ${fresh?'ok':'warn'}">${fresh?'● 实时':'● 停滞'}</span>
-    </span></h2>
-    <div class="pred">
-      <div class="box" style="min-width:150px"><div class="lbl">实时 p（本根K未收盘，逐点变化）</div>
-        <div class="val" style="font-size:30px;color:${lv.dir?'var(--up)':'var(--dn)'}">${lv.p.toFixed(4)}</div>
-        <div class="lbl">更新 ${new Date(lv.updated_ms).toUTCString().slice(17,25)} UTC · 本根 ${lv.n_ticks||0} 点</div></div>
-      <div class="box"><div class="lbl">实时方向</div>
-        <div class="val" style="color:${lv.dir?'var(--up)':'var(--dn)'}">${lv.dir?'看涨 ▲':'看跌 ▼'}</div></div>
-      <div class="box"><div class="lbl">实时价（合约）</div><div class="val">${fmtP(lv.px)}</div></div>
-    </div>
-    <canvas id="lv-${st.id}"></canvas>
-  </div>`;
-}
-
-function drawLive(canvas, hist){
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width = canvas.clientWidth * devicePixelRatio;
-  const H = canvas.height = canvas.clientHeight * devicePixelRatio;
-  ctx.clearRect(0,0,W,H);
-  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
-  ctx.fillText("本根K内 p 值演变", 8*devicePixelRatio, 12*devicePixelRatio);
-  if(!hist || hist.length < 2) return;
-  const ps = hist.map(h=>h[1]);
-  let lo = Math.min(...ps), hi = Math.max(...ps);
-  if (hi-lo < 1e-6){ hi += 5e-4; lo -= 5e-4; }
-  const pad = 10*devicePixelRatio, top = 18*devicePixelRatio;
-  const X = i => pad + i/(hist.length-1)*(W-2*pad);
-  const Y = v => H - pad - (v-lo)/(hi-lo)*(H-pad-top);
-  // 0.5 线（若在范围内）
-  if (0.5 >= lo && 0.5 <= hi){
-    ctx.strokeStyle="#3a4150"; ctx.setLineDash([4,4]); ctx.beginPath();
-    ctx.moveTo(pad,Y(0.5)); ctx.lineTo(W-pad,Y(0.5)); ctx.stroke(); ctx.setLineDash([]);
-  }
-  ctx.strokeStyle="#e8b339"; ctx.lineWidth=1.5*devicePixelRatio; ctx.beginPath();
-  hist.forEach((h,i)=> i?ctx.lineTo(X(i),Y(h[1])):ctx.moveTo(X(i),Y(h[1])));
-  ctx.stroke();
-  // 最新点
-  ctx.fillStyle = ps[ps.length-1] >= 0.5 ? "#26a69a" : "#ef5350";
-  ctx.beginPath(); ctx.arc(X(hist.length-1), Y(ps[ps.length-1]), 3*devicePixelRatio, 0, 7); ctx.fill();
-}
-
-// ---------- 渲染 ----------
-function renderCard(st){
-  const sig = st.signal;
-  const pPct = st.p==null ? 0 : Math.abs(st.p-0.5);           // |p-0.5| 进度
-  const thrPct = Math.min(100, (pPct/st.thr)*50);             // 阈值线位置（p=0.5±thr → 50%）
-  const statusCls = st.status==="running" ? "ok" : (st.status==="expired" ? "warn" : "err");
-  const statusTxt = {running:"运行中", starting:"启动中", error:"异常", expired:"模型过期"}[st.status] || st.status;
-  const s = st.stats;
-  const openRows = (st.open||[]).map(o=>`
-    <tr><td>${fmtT(o.bar_close_ms-60000)}</td><td>${DIR(o.dir)}</td>
-        <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("");
-  const histRows = [...(st.history||[])].reverse().slice(0,30).map(h=>`
-    <tr><td>${fmtT(h.open_ms)}</td><td>${DIR(h.dir)}</td>
-        <td>${fmtP(h.anchor)}</td><td>${fmtP(h.settle_close)}</td>
-        <td>${h.win?'<span class="up">胜 ✔</span>':'<span class="dn">负 ✘</span>'}</td></tr>`).join("");
-  return `
-  <div class="card">
-    <h2>${st.label}
-      <span>
-        ${sig?'<span class="badge sig">信号中</span>':''}
-        <span class="badge ${statusCls}">${statusTxt}</span>
-      </span>
-    </h2>
-    <div class="pred">
-      <div class="box"><div class="lbl">当前预测概率 p（&gt;0.5 看涨）</div>
-        <div class="val" style="color:${st.p==null?'inherit':(st.dir?'var(--up)':'var(--dn)')}">${st.p==null?'--':st.p.toFixed(4)}</div></div>
-      <div class="box"><div class="lbl">触发阈值 |p−0.5| ≥</div><div class="val">${st.thr.toFixed(5)}</div></div>
-      <div class="box"><div class="lbl">当前 |p−0.5|</div>
-        <div class="val" style="color:${sig?'var(--gold)':'var(--dim)'}">${st.p==null?'--':Math.abs(st.p-0.5).toFixed(5)}</div></div>
-    </div>
-    <div class="bar"><div class="fill" style="width:${Math.min(100,pPct*200)}%"></div>
-      <div class="thr-mark" style="left:50%"></div></div>
-    <div class="cd" data-cd="${st.next_bar_close_ms||''}">本根K结束 --:--</div>
-    ${renderLive(st)}
-    <div class="stats">
-      <div><div class="lbl">总信号</div><div class="num">${s.total}</div></div>
-      <div><div class="lbl">多 / 空</div><div class="num">${s.long} / ${s.short}</div></div>
-      <div><div class="lbl">胜率</div><div class="num" style="color:${s.winrate==null?'inherit':(s.winrate>=0.544?'var(--up)':'var(--dn)')}">${fmtWr(s.winrate)}</div></div>
-      <div><div class="lbl">赔付率</div><div class="num">${st.payout}</div></div>
-    </div>
-    <canvas id="cv-${st.id}"></canvas>
-    ${st.open && st.open.length ? `
-    <h2 style="margin-top:10px">当前持仓 <span class="badge">${st.open.length} 单</span></h2>
-    <table><tr><th>开单时间</th><th>方向</th><th>锚定价</th><th>p</th><th>预计结算</th></tr>${openRows}</table>`:''}
-    <h2 style="margin-top:10px">预测历史（最近 30 条）</h2>
-    ${histRows ? `<table><tr><th>开单时间</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>${histRows}</table>`
-               : '<div class="placeholder">暂无已结算信号</div>'}
-  </div>`;
-}
-
+// ---------- 主循环：1s 拉 state，逐字段更新（无整卡重建，不闪） ----------
+const built = {};
 async function tick(){
   try{
     const st = await (await fetch("/api/state")).json();
-    document.getElementById("meta").textContent =
+    $("meta").textContent =
       `引擎已运行 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · ${new Date().toUTCString().slice(17,25)} UTC`;
-    const btc = Object.values(st.configs||{}).filter(c=>c.symbol==="BTCUSDT");
-    document.getElementById("cards-btc").innerHTML =
-      btc.map(renderCard).join("") ||
-      '<div class="card"><div class="placeholder">无 BTC 配置</div></div>';
-    btc.forEach(c=>{ const cv = document.getElementById("cv-"+c.id);
-      if(cv) drawCurve(cv, c.roll);
-      const lv = document.getElementById("lv-"+c.id);
-      if(lv && c.live) drawLive(lv, c.live.hist); });
-    document.getElementById("foot").textContent =
-      `盘中实时预测由服务端 WS kline 流逐点驱动 · bar 收盘后冻结为最终值进账本（REST 权威判定，与回放口径一致）`;
-  }catch(e){ document.getElementById("foot").textContent = "state 拉取失败: "+e; }
+    const box = $("cards-btc");
+    Object.values(st.configs||{}).filter(c=>c.symbol==="BTCUSDT").forEach(c=>{
+      if (!built[c.id]){ built[c.id] = true; box.appendChild(buildCard(c)); }
+      updateCard(c);
+    });
+    $("foot").textContent =
+      `盘中实时预测由服务端逐点驱动（forming bar 每 2s 快照） · bar 收盘冻结为最终值进账本 · 展示价为浏览器直连币安 WS`;
+  }catch(e){ $("foot").textContent = "state 拉取失败: "+e; }
 }
 tick(); setInterval(tick, 1000);
 </script>
