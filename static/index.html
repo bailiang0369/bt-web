@@ -74,6 +74,14 @@
   </div>
 </div>
 <div class="footer" id="foot">--</div>
+<div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;
+     align-items:center;justify-content:center" onclick="if(event.target===this)closeModal()">
+  <div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;width:min(680px,92vw)">
+    <div class="hrow"><span class="name" id="modal-title">滚动胜率</span>
+      <span class="badge" style="cursor:pointer" onclick="closeModal()">关闭 ✕</span></div>
+    <canvas id="modal-cv" style="width:100%;height:220px;display:block"></canvas>
+  </div>
+</div>
 
 <script>
 // ---------- 浏览器直连币安 WS：顶部实时价（全页唯一价格显示） ----------
@@ -145,12 +153,14 @@ function buildCard(st){
     </div>
     <div class="bar"><div class="fill" id="fill-${st.id}" style="width:0%"></div>
       <div class="thr-mark" style="left:50%"></div></div>
-    <div class="oneline" id="fin-${st.id}">收盘判定 --</div>
-    <div class="oneline" id="stats-${st.id}">--</div>
-    <canvas id="cv-${st.id}"></canvas>
+    <div class="row" style="justify-content:space-between">
+      <span class="oneline" id="stats-${st.id}" style="flex:1">--</span>
+      <span class="badge" id="wrbtn-${st.id}" style="cursor:pointer">胜率曲线</span>
+    </div>
     <h3>持仓与历史</h3>
     <div id="openbox-${st.id}"></div>
     <div id="histbox-${st.id}"></div>`;
+  div.querySelector("#wrbtn-"+st.id).onclick = () => openModal(st.id, st.roll);
   return div;
 }
 
@@ -185,13 +195,6 @@ function updateCard(st){
   const cd = $("cd-"+id);
   if (!cd.dataset.cd && st.next_bar_close_ms) cd.dataset.cd = st.next_bar_close_ms;
 
-  // 收盘判定（权威值）
-  const fin = st.p == null ? "收盘判定 --（等待首根 bar）"
-    : `收盘判定 <b class="${DIR_CLS(st.dir)}">${st.p.toFixed(4)} ${DIR_TXT(st.dir)}</b>` +
-      (st.signal ? " · <b style='color:var(--gold)'>已触发</b>" : "");
-  const finEl = $("fin-"+id);
-  if (finEl.dataset.v !== String(st.p) + st.signal){ finEl.dataset.v = String(st.p) + st.signal; finEl.innerHTML = fin; }
-
   // 统计一行
   const s = st.stats;
   const stx = `总 <b>${s.total}</b> ｜ 多 <b>${s.long}</b> ｜ 空 <b>${s.short}</b> ｜ 胜 <b>${s.wins}</b> ｜ 胜率 <b style="color:${s.winrate==null?'var(--txt)':(s.winrate>=0.544?'var(--up)':'var(--dn)')}">${fmtWr(s.winrate)}</b>`;
@@ -225,16 +228,17 @@ function updateCard(st){
   drawCurve($("cv-"+id), st.roll);
 }
 
-// ---------- 滚动胜率曲线 ----------
+// ---------- 胜率曲线：按钮弹出层 ----------
+let modalCfg = null;   // 当前弹层展示的 config id
 function drawCurve(canvas, roll){
   const ctx = canvas.getContext("2d");
   const W = canvas.width = canvas.clientWidth * devicePixelRatio;
   const H = canvas.height = canvas.clientHeight * devicePixelRatio;
   ctx.clearRect(0,0,W,H);
-  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
-  ctx.fillText("滚动20单胜率（金线=平衡线 54.4%）", 8*devicePixelRatio, 12*devicePixelRatio);
+  ctx.fillStyle="#8b95a5"; ctx.font=`${11*devicePixelRatio}px sans-serif`;
+  ctx.fillText("滚动20单胜率（金线=平衡线 54.4%）", 8*devicePixelRatio, 14*devicePixelRatio);
   if(!roll || roll.length < 2) return;
-  const x0 = roll[0].i, x1 = roll[roll.length-1].i, pad = 8*devicePixelRatio;
+  const x0 = roll[0].i, x1 = roll[roll.length-1].i, pad = 10*devicePixelRatio;
   const X = i => pad + (i-x0)/(Math.max(1,x1-x0)) * (W-2*pad);
   const Y = v => H - pad - (v-0.3)/(0.9-0.3) * (H-2*pad);
   ctx.strokeStyle="#e8b339"; ctx.setLineDash([4,4]); ctx.beginPath();
@@ -243,6 +247,14 @@ function drawCurve(canvas, roll){
   roll.forEach((r,k)=> k?ctx.lineTo(X(r.i),Y(r.wr)):ctx.moveTo(X(r.i),Y(r.wr)));
   ctx.stroke();
 }
+
+function openModal(cfgId, roll){
+  modalCfg = cfgId;
+  $("modal-title").textContent = document.querySelector("#card-"+cfgId+" .name").textContent + " · 滚动胜率";
+  $("modal").style.display = "flex";
+  drawCurve($("modal-cv"), roll);
+}
+function closeModal(){ modalCfg = null; $("modal").style.display = "none"; }
 
 // ---------- 主循环 ----------
 const built = {};
@@ -256,6 +268,7 @@ async function tick(){
       const box = $(c.symbol==="ETHUSDT" ? "cards-eth" : "cards-btc");
       if (!built[c.id]){ built[c.id] = true; box.appendChild(buildCard(c)); }
       if (c.status !== "pending") updateCard(c);
+      if (modalCfg === c.id) drawCurve($("modal-cv"), c.roll);   // 弹层打开时跟随刷新
     });
     $("foot").textContent =
       `实时预测每 2s 逐点更新（forming bar） · 收盘冻结进账本（REST 权威判定，与回放口径一致） · 顶部价格为浏览器直连币安 WS`;
