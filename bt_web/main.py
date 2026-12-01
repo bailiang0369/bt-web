@@ -27,17 +27,18 @@ def main() -> None:
     state: dict = {"configs": {}, "prices": {}, "engine": {"started": time.time() * 1000}}
     lock = threading.Lock()
 
-    # 一期配置：BTC 1m→15m 工作日专模（唯一有现成导出模型的格子）。
-    # 后续从 Kaggle 导出新模型后，在这里追加 Config 即可点亮新格子。
-    cfgs = [Config("btc_h15wd", "BTCUSDT", BASE / "models" / "h15wd")]
+    # 一期 + 二期配置：5 个格子全部点亮（days_mode 由 Config 自动从 meta.json 读取）。
+    cfgs = [
+        Config("btc_h15wd", "BTCUSDT", BASE / "models" / "h15wd"),
+        Config("btc_h10",   "BTCUSDT", BASE / "models" / "h10"),
+        Config("btc_h30",   "BTCUSDT", BASE / "models" / "h30wd"),
+        Config("btc_h15we", "BTCUSDT", BASE / "models" / "h15_we"),
+        Config("eth_h15",   "ETHUSDT", BASE / "models" / "eth_h15"),
+    ]
 
     # 规划中的格子：先占位展示状态（实验总结 §1/§47.12 定稿口径，禁上格子不列）
     planned = [
-        ("btc_h3ob",  "BTCUSDT", "BTC 1m→3m（订单簿）",   "三期：需盘口数据通道"),
-        ("btc_h10",   "BTCUSDT", "BTC 1m→10m（基线）",    "二期：Kaggle 导出模型后点亮"),
-        ("btc_h30",   "BTCUSDT", "BTC 1m→30m（精品腿）",  "二期：Kaggle 导出模型后点亮"),
-        ("btc_h15we", "BTCUSDT", "BTC 1m→15m 周末专模",   "二期：未确认档"),
-        ("eth_h15",   "ETHUSDT", "ETH 1m→15m（全周）",    "二期：Kaggle 导出模型后点亮"),
+        ("btc_h3ob", "BTCUSDT", "BTC 1m→3m（订单簿）", "三期：需盘口数据通道"),
     ]
     for cid, sym, label, note in planned:
         state["configs"][cid] = {

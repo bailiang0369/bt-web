@@ -60,12 +60,18 @@ class Config:
     """一个格子 = 一个 Config（一期只有 h15wd，后续从 Kaggle 导出新模型再挂）。"""
 
     def __init__(self, cfg_id: str, symbol: str, models_dir: Path,
-                 workday_only: bool = True, slots: int = 10, cooldown_min: int = 15,
+                 days_mode: str | None = None, slots: int = 10, cooldown_min: int = 15,
                  live: bool = True):
         self.live = live          # 是否启用盘中 WS 实时预测预览
         self.id = cfg_id
         self.symbol = symbol
-        self.workday_only = workday_only
+        # 交易日过滤：all / workday / weekend（缺省读 meta.days_mode，兼容旧 workday_only）
+        meta_days = None
+        try:
+            meta_days = self._peek_days_mode(models_dir)
+        except Exception:
+            pass
+        self.days_mode = days_mode or meta_days or "workday"
         self.slots = slots
         self.cooldown_min = cooldown_min
         self.meta = json.loads((models_dir / "meta.json").read_text(encoding="utf-8"))
@@ -77,6 +83,13 @@ class Config:
         files = [models_dir / "models" / f"m{i}.txt"
                  for i in range(len(self.meta["seeds"]))]
         self.ensemble = Ensemble([str(f) for f in files])
+
+    @staticmethod
+    def _peek_days_mode(models_dir: Path) -> str | None:
+        meta = json.loads((models_dir / "meta.json").read_text(encoding="utf-8"))
+        if "days_mode" in meta:
+            return meta["days_mode"]
+        return "workday" if meta.get("workday_only") else "all"
 
 
 class Engine:
@@ -104,7 +117,8 @@ class Engine:
             self.state.setdefault("configs", {})[c.id] = {
                 "id": c.id, "symbol": c.symbol,
                 "label": f"{c.symbol.replace('USDT', '')} 1m→{c.horizon}m"
-                         + ("（工作日）" if c.workday_only else "（全周）"),
+                         + {"workday": "（工作日）", "weekend": "（周末）",
+                            "all": "（全周）"}[c.days_mode],
                 "thr": c.thr, "payout": c.payout, "horizon": c.horizon,
                 "status": "starting", "p": None, "dir": None,
                 "signal": False, "last_bar_close_ms": None,
@@ -339,9 +353,11 @@ class _Runner:
                 self.put(last_bar_close_ms=bar_close_ms, p=p, dir=direction,
                          signal=abs(p - 0.5) >= c.thr, status="running")
 
-                # 5) 闸门
+                # 5) 闸门（交易日过滤：workday=UTC Mon-Fri，weekend=Sat/Sun）
                 wd = dt.datetime.fromtimestamp(bar_close_ms / 1000, dt.timezone.utc).weekday() + 1
-                if c.workday_only and wd > 5:
+                if c.days_mode == "workday" and wd > 5:
+                    continue
+                if c.days_mode == "weekend" and wd < 6:
                     continue
                 if now_ms >= c.valid_until:
                     self.put(status="expired")
