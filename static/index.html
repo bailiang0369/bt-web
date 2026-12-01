@@ -264,7 +264,7 @@ async function tick(){
       if (modalCfg === c.id) drawCurve($("modal-cv"), c.roll);   // 弹层打开时跟随刷新
     });
     $("foot").textContent =
-      `实时预测每 2s 逐点更新（forming bar） · 收盘冻结进账本（REST 权威判定，与回放口径一致） · 顶部价格为浏览器直连币安 WS`;
+      `盘中实时预测由币安 WS kline 推流逐点驱动（合约 /market/ws 新通道） · 收盘冻结进账本（REST 权威判定，与回放口径一致） · 顶部价格为浏览器直连币安 WS`;
   }catch(e){ $("foot").textContent = "state 拉取失败: "+e; }
 }
 tick(); setInterval(tick, 1000);
