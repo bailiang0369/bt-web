@@ -11,41 +11,45 @@
     --gold:#e8b339; --blue:#4a8fd4;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:var(--bg);color:var(--txt);font:14px/1.5 "Segoe UI",system-ui,sans-serif;padding:14px}
-  header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;flex-wrap:wrap;gap:6px}
-  header h1{font-size:18px;font-weight:600}
-  header .sub{color:var(--dim);font-size:12px}
-  .cols{display:flex;gap:14px}
-  .col{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}
+  body{background:var(--bg);color:var(--txt);font:13px/1.45 "Segoe UI",system-ui,sans-serif;padding:12px}
+  header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;flex-wrap:wrap;gap:6px}
+  header h1{font-size:17px;font-weight:600}
+  .sub{color:var(--dim);font-size:12px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px}
   @media(max-width:900px){.cols{flex-direction:column}}
-  .pricebar{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;
+  .pricebar{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;
     display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
-  .pricebar .sym{font-size:16px;font-weight:700;letter-spacing:.5px}
-  .px{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
-  .px .tag{font-size:11px;color:var(--dim);font-weight:400;margin-right:6px}
+  .pricebar .sym{font-size:15px;font-weight:700;letter-spacing:.5px}
+  .px{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
+  .px .tag{font-size:11px;color:var(--dim);font-weight:400;margin-right:4px}
   .up{color:var(--up)} .dn{color:var(--dn)}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-  .card h2{font-size:14px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
-  .badge{font-size:11px;padding:2px 8px;border-radius:10px;background:var(--panel2);color:var(--dim)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+  .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .hrow{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+  .hrow .name{font-size:14px;font-weight:600}
+  .badge{font-size:11px;padding:1px 8px;border-radius:9px;background:var(--panel2);color:var(--dim);white-space:nowrap}
   .badge.ok{color:var(--up)} .badge.warn{color:var(--gold)} .badge.err{color:var(--dn)}
   .badge.sig{color:#000;background:var(--gold);font-weight:700}
-  .pred{display:flex;gap:10px;margin:8px 0;flex-wrap:wrap}
-  .pred .box{flex:1;min-width:110px;background:var(--panel2);border-radius:8px;padding:8px 10px}
-  .lbl{font-size:11px;color:var(--dim)}
-  .val{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
-  .bar{height:8px;background:var(--panel2);border-radius:4px;margin:6px 0;position:relative;overflow:hidden}
+  .live_p{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+  .fin_p{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--dim)}
+  .kv{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .kv b{color:var(--txt);font-weight:600}
+  .cd{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--blue);white-space:nowrap}
+  .bar{height:5px;background:var(--panel2);border-radius:3px;margin:6px 0;position:relative;overflow:hidden}
   .bar .fill{position:absolute;top:0;bottom:0;left:0;background:linear-gradient(90deg,#3a4150,#4a8fd4)}
-  .cd{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center;padding:6px 0}
-  .stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-  .stats div{flex:1;min-width:86px;background:var(--panel2);border-radius:8px;padding:6px 8px;text-align:center}
-  .stats .num{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
-  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
-  th{color:var(--dim);text-align:left;font-weight:500;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
-  td{padding:4px 6px;border-bottom:1px solid #1f2530;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .bar .thr-mark{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--gold)}
+  .oneline{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis}
+  .oneline b{color:var(--txt);font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:4px}
+  th{color:var(--dim);text-align:left;font-weight:500;padding:3px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:3px 6px;border-bottom:1px solid #1f2530;font-variant-numeric:tabular-nums;white-space:nowrap}
   tr:hover td{background:var(--panel2)}
-  .placeholder{color:var(--dim);text-align:center;padding:28px 10px;font-size:13px}
-  canvas{width:100%;height:110px;display:block}
-  .footer{color:var(--dim);font-size:11px;margin-top:14px;text-align:center}
+  .placeholder{color:var(--dim);text-align:center;padding:10px;font-size:12px}
+  canvas{width:100%;height:80px;display:block}
+  .footer{color:var(--dim);font-size:11px;margin-top:12px;text-align:center}
+  h3{font-size:12px;color:var(--dim);font-weight:500;margin:8px 0 2px}
 </style>
 </head>
 <body>
@@ -66,28 +70,25 @@
       <span><span class="px"><span class="tag">现货</span><span id="p-es">--</span></span>
             <span class="px"><span class="tag">合约</span><span id="p-ef">--</span></span></span>
     </div>
-    <div class="card"><h2>ETH 格子（二期点亮）<span class="badge">等待模型导出</span></h2>
-      <div class="placeholder">ETH 1m→15m 全周通用配置需先在 Kaggle 跑 h15wdexp 导出模型<br>
-      届时此处显示：当前预测 / 阈值 / 倒计时 / 历史 / 胜率曲线</div>
-    </div>
+    <div id="cards-eth"></div>
   </div>
 </div>
 <div class="footer" id="foot">--</div>
 
 <script>
-// ---------- 浏览器直连币安 WS：亚秒级实时价（展示用） ----------
+// ---------- 浏览器直连币安 WS：顶部实时价（全页唯一价格显示） ----------
 function connect(url, id){
   const el = document.getElementById(id);
-  const onmsg = m => {
+  const ws = new WebSocket(url);
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
     const v = parseFloat(m.b ?? m.p);
-    if (v == null || isNaN(v)) return;
+    if (isNaN(v)) return;
     const o = el.dataset.v ? parseFloat(el.dataset.v) : null;
     el.textContent = v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
     el.className = "px " + (o==null ? "" : (v>=o ? "up":"dn"));
     el.dataset.v = v;
   };
-  const ws = new WebSocket(url);
-  ws.onmessage = e => onmsg(JSON.parse(e.data));
   ws.onclose = () => setTimeout(()=>connect(url,id), 3000);
 }
 connect("wss://stream.binance.com:9443/ws/btcusdt@bookTicker", "p-bs");
@@ -97,13 +98,12 @@ connect("wss://fstream.binance.com/ws/ethusdt@markPrice@1s",  "p-ef");
 
 // ---------- 工具 ----------
 const fmtT = ms => { const d = new Date(ms); const p = n => String(n).padStart(2,"0");
-  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`; };
+  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`; };
 const fmtP = (v,d=2) => v==null ? "--" : Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
 const fmtWr = v => v==null ? "--" : (100*v).toFixed(1)+"%";
-const DIR = d => d===1 ? '<span class="up">多 ▲</span>' : '<span class="dn">空 ▼</span>';
 const $ = id => document.getElementById(id);
 
-// ---------- 倒计时（只改文本，不重建 DOM） ----------
+// ---------- 倒计时（只改文本） ----------
 setInterval(()=>{
   document.querySelectorAll("[data-cd]").forEach(el=>{
     const target = +el.dataset.cd; if(!target) return;
@@ -112,122 +112,102 @@ setInterval(()=>{
   });
 }, 250);
 
-// ---------- 卡片：结构只建一次，之后逐字段更新 ----------
+// ---------- 卡片：紧凑一行式，结构只建一次 ----------
 function buildCard(st){
   const div = document.createElement("div");
   div.className = "card"; div.id = "card-" + st.id;
+  if (st.status === "pending"){
+    div.innerHTML = `
+      <div class="hrow">
+        <span class="name">${st.label}</span>
+        <span style="display:flex;gap:6px">
+          <span class="badge">${st.thr==null?"":"阈值 " + st.thr.toFixed(4)}</span>
+          <span class="badge warn">待接入</span>
+        </span></div>
+      <div class="placeholder">${st.note || ""}</div>`;
+    return div;
+  }
   div.innerHTML = `
-    <h2><span id="h-${st.id}">${st.label}</span>
+    <div class="hrow">
+      <span class="name">${st.label}</span>
       <span style="display:flex;gap:6px">
-        <span class="badge sig" id="sig-${st.id}" style="display:none">信号中</span>
+        <span class="badge sig" id="sig-${st.id}" style="display:none">信号</span>
         <span class="badge" id="stat-${st.id}">--</span>
-      </span></h2>
-    <div class="pred">
-      <div class="box"><div class="lbl">当前预测概率 p（&gt;0.5 看涨）</div>
-        <div class="val" id="p-${st.id}">--</div></div>
-      <div class="box"><div class="lbl">触发阈值 |p−0.5| ≥</div>
-        <div class="val">${st.thr.toFixed(5)}</div></div>
-      <div class="box"><div class="lbl">当前 |p−0.5|</div>
-        <div class="val" id="dev-${st.id}" style="color:var(--dim)">--</div></div>
+      </span></div>
+    <div class="row">
+      <span><span class="lbl" style="font-size:11px;color:var(--dim)">实时 </span>
+        <span class="live_p" id="lp-${st.id}">--</span></span>
+      <span class="kv" id="ldir-${st.id}" style="font-size:13px">--</span>
+      <span class="kv">阈 <b id="thr-${st.id}">--</b></span>
+      <span class="kv">|p−0.5| <b id="dev-${st.id}">--</b></span>
+      <span style="flex:1"></span>
+      <span class="kv">收盘 <span class="cd" data-cd="" id="cd-${st.id}">--:--</span></span>
     </div>
     <div class="bar"><div class="fill" id="fill-${st.id}" style="width:0%"></div>
       <div class="thr-mark" style="left:50%"></div></div>
-    <div class="cd" data-cd="" id="cd-${st.id}">--:--</div>
-    <div class="card" style="background:var(--panel2)">
-      <h2>盘中实时预测（forming bar，逐点更新）
-        <span style="display:flex;gap:6px">
-          <span class="badge sig" id="lsig-${st.id}" style="display:none">阈值已过(预览)</span>
-          <span class="badge" id="lfresh-${st.id}">--</span>
-        </span></h2>
-      <div class="pred">
-        <div class="box" style="min-width:150px"><div class="lbl">实时 p（本根K未收盘）</div>
-          <div class="val" style="font-size:30px" id="lp-${st.id}">--</div>
-          <div class="lbl" id="lmeta-${st.id}">--</div></div>
-        <div class="box"><div class="lbl">实时方向</div>
-          <div class="val" id="ldir-${st.id}" style="color:var(--dim)">--</div></div>
-        <div class="box"><div class="lbl">实时价（合约）</div>
-          <div class="val" id="lpx-${st.id}">--</div></div>
-      </div>
-    </div>
-    <div class="stats">
-      <div><div class="lbl">总信号</div><div class="num" id="tot-${st.id}">0</div></div>
-      <div><div class="lbl">多 / 空</div><div class="num" id="ls-${st.id}">0 / 0</div></div>
-      <div><div class="lbl">胜率</div><div class="num" id="wr-${st.id}">--</div></div>
-      <div><div class="lbl">赔付率</div><div class="num">${st.payout}</div></div>
-    </div>
+    <div class="oneline" id="fin-${st.id}">收盘判定 --</div>
+    <div class="oneline" id="stats-${st.id}">--</div>
     <canvas id="cv-${st.id}"></canvas>
-    <h2 style="margin-top:10px">当前持仓 <span class="badge" id="opn-${st.id}">0 单</span></h2>
-    <div id="openbox-${st.id}"><div class="placeholder">无持仓</div></div>
-    <h2 style="margin-top:10px">预测历史（最近 30 条）</h2>
-    <div id="histbox-${st.id}"><div class="placeholder">暂无已结算信号</div></div>`;
+    <h3>持仓与历史</h3>
+    <div id="openbox-${st.id}"></div>
+    <div id="histbox-${st.id}"></div>`;
   return div;
 }
 
 const STATUS_TXT = {running:"运行中", starting:"启动中", error:"异常", expired:"模型过期"};
 const STATUS_CLS = {running:"ok", starting:"", error:"err", expired:"warn"};
+const DIR_TXT = d => d===1 ? "看涨 ▲" : "看跌 ▼";
+const DIR_CLS = d => d===1 ? "up" : "dn";
 
 function updateCard(st){
   const id = st.id;
-  const statusTxt = STATUS_TXT[st.status] || st.status;
   const stat = $("stat-"+id);
+  const statusTxt = STATUS_TXT[st.status] || st.status;
   if (stat.textContent !== statusTxt){ stat.textContent = statusTxt; stat.className = "badge " + (STATUS_CLS[st.status]||""); }
-  const sig = $("sig-"+id); sig.style.display = st.signal ? "" : "none";
+  $("sig-"+id).style.display = st.signal ? "" : "none";
 
-  if (st.p != null){
-    const pv = st.p.toFixed(4);
-    const pEl = $("p-"+id);
-    if (pEl.textContent !== pv){ pEl.textContent = pv; pEl.style.color = st.dir ? "var(--up)" : "var(--dn)"; }
-    const dev = Math.abs(st.p-0.5).toFixed(5);
-    const dEl = $("dev-"+id);
-    if (dEl.textContent !== dev){ dEl.textContent = dev; dEl.style.color = st.signal ? "var(--gold)" : "var(--dim)"; }
-    $("fill-"+id).style.width = Math.min(100, Math.abs(st.p-0.5)*200) + "%";
+  // 实时（WS/轮询 forming bar）
+  const lv = st.live;
+  if (lv && lv.p != null){
+    const lp = $("lp-"+id), pv = lv.p.toFixed(4);
+    if (lp.textContent !== pv){ lp.textContent = pv; lp.className = "live_p " + DIR_CLS(lv.dir); }
+    const ld = $("ldir-"+id), dt2 = DIR_TXT(lv.dir);
+    if (ld.textContent !== dt2){ ld.textContent = dt2; ld.className = "kv " + DIR_CLS(lv.dir); }
+    const thr = $("thr-"+id), tt = st.thr.toFixed(4);
+    if (thr.textContent !== tt) thr.textContent = tt;
+    const dev = Math.abs(lv.p-0.5).toFixed(4);
+    const dv = $("dev-"+id);
+    if (dv.textContent !== dev){ dv.textContent = dev; dv.style.color = lv.signal ? "var(--gold)" : ""; }
+    $("fill-"+id).style.width = Math.min(100, Math.abs(lv.p-0.5)*200) + "%";
+    const cd = $("cd-"+id), target = lv.bar_close_ms || "";
+    if (cd.dataset.cd !== String(target)) cd.dataset.cd = target;
   }
   const cd = $("cd-"+id);
-  const target = st.next_bar_close_ms || "";
-  if (cd.dataset.cd !== String(target)) cd.dataset.cd = target;
+  if (!cd.dataset.cd && st.next_bar_close_ms) cd.dataset.cd = st.next_bar_close_ms;
 
-  // 实时面板
-  const lv = st.live;
-  const lfresh = $("lfresh-"+id), lmeta = $("lmeta-"+id);
-  if (lv && lv.p != null){
-    const fresh = Date.now() - lv.updated_ms < 8000;
-    const ft = fresh ? "● 实时" : "● 停滞";
-    if (lfresh.textContent !== ft) lfresh.className = "badge " + (fresh ? "ok" : "warn");
-    if (lfresh.textContent !== ft) lfresh.textContent = ft;
-    const lpv = lv.p.toFixed(4);
-    const lp = $("lp-"+id);
-    if (lp.textContent !== lpv){ lp.textContent = lpv; lp.style.color = lv.dir ? "var(--up)" : "var(--dn)"; }
-    const ldir = $("ldir-"+id);
-    const dt2 = lv.dir ? "看涨 ▲" : "看跌 ▼";
-    if (ldir.textContent !== dt2){ ldir.textContent = dt2; ldir.style.color = lv.dir ? "var(--up)" : "var(--dn)"; }
-    $("lpx-"+id).textContent = fmtP(lv.px);
-    const mt = `更新 ${new Date(lv.updated_ms).toUTCString().slice(17,25)} UTC · 本根 ${lv.n_ticks||0} 点`;
-    if (lmeta.textContent !== mt) lmeta.textContent = mt;
-    $("lsig-"+id).style.display = lv.signal ? "" : "none";
-  } else {
-    const t = "WS 连接中…";
-    if (lfresh.textContent !== t) lfresh.textContent = t;
-  }
+  // 收盘判定（权威值）
+  const fin = st.p == null ? "收盘判定 --（等待首根 bar）"
+    : `收盘判定 <b class="${DIR_CLS(st.dir)}">${st.p.toFixed(4)} ${DIR_TXT(st.dir)}</b>` +
+      (st.signal ? " · <b style='color:var(--gold)'>已触发</b>" : "");
+  const finEl = $("fin-"+id);
+  if (finEl.dataset.v !== String(st.p) + st.signal){ finEl.dataset.v = String(st.p) + st.signal; finEl.innerHTML = fin; }
 
-  // 统计
+  // 统计一行
   const s = st.stats;
-  $("tot-"+id).textContent = s.total;
-  $("ls-"+id).textContent = s.long + " / " + s.short;
-  const wrEl = $("wr-"+id), wrt = fmtWr(s.winrate);
-  if (wrEl.textContent !== wrt){ wrEl.textContent = wrt;
-    wrEl.style.color = s.winrate==null ? "inherit" : (s.winrate>=0.544 ? "var(--up)" : "var(--dn)"); }
+  const stx = `总 <b>${s.total}</b> ｜ 多 <b>${s.long}</b> ｜ 空 <b>${s.short}</b> ｜ 胜 <b>${s.wins}</b> ｜ 胜率 <b style="color:${s.winrate==null?'var(--txt)':(s.winrate>=0.544?'var(--up)':'var(--dn)')}">${fmtWr(s.winrate)}</b>`;
+  const stEl = $("stats-"+id);
+  if (stEl.dataset.v !== stx){ stEl.dataset.v = stx; stEl.innerHTML = stx; }
 
-  // 持仓/历史：仅在内容签名变化时重建 tbody
-  const openSig = (st.open||[]).map(o=>o.bar_close_ms).join(",");
+  // 持仓一行 + 历史表（签名变化才重建）
+  const open = st.open || [];
+  const openSig = open.map(o=>o.bar_close_ms).join(",");
   const ob = $("openbox-"+id);
   if (ob.dataset.sig !== openSig){
     ob.dataset.sig = openSig;
-    $("opn-"+id).textContent = (st.open||[]).length + " 单";
-    ob.innerHTML = (st.open||[]).length ? `
-      <table><tr><th>开单时间</th><th>方向</th><th>锚定价</th><th>p</th><th>预计结算</th></tr>
-      ${(st.open||[]).map(o=>`<tr><td>${fmtT(o.bar_close_ms-60000)}</td><td>${DIR(o.dir)}</td>
-        <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("")}
-      </table>` : '<div class="placeholder">无持仓</div>';
+    ob.innerHTML = open.length
+      ? `<div class="oneline">持仓 ${open.length}：${open.map(o=>
+          `${fmtT(o.bar_close_ms-60000)} ${DIR(o.dir)} 锚${fmtP(o.anchor)} p${o.p.toFixed(3)}`).join(" ｜ ")}</div>`
+      : "";
   }
   const hist = st.history || [];
   const histSig = hist.length + ":" + (hist.length ? hist[hist.length-1].settle_ms : 0);
@@ -252,7 +232,7 @@ function drawCurve(canvas, roll){
   const H = canvas.height = canvas.clientHeight * devicePixelRatio;
   ctx.clearRect(0,0,W,H);
   ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
-  ctx.fillText("滚动20单胜率", 8*devicePixelRatio, 12*devicePixelRatio);
+  ctx.fillText("滚动20单胜率（金线=平衡线 54.4%）", 8*devicePixelRatio, 12*devicePixelRatio);
   if(!roll || roll.length < 2) return;
   const x0 = roll[0].i, x1 = roll[roll.length-1].i, pad = 8*devicePixelRatio;
   const X = i => pad + (i-x0)/(Math.max(1,x1-x0)) * (W-2*pad);
@@ -264,20 +244,21 @@ function drawCurve(canvas, roll){
   ctx.stroke();
 }
 
-// ---------- 主循环：1s 拉 state，逐字段更新（无整卡重建，不闪） ----------
+// ---------- 主循环 ----------
 const built = {};
 async function tick(){
   try{
     const st = await (await fetch("/api/state")).json();
     $("meta").textContent =
-      `引擎已运行 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · ${new Date().toUTCString().slice(17,25)} UTC`;
-    const box = $("cards-btc");
-    Object.values(st.configs||{}).filter(c=>c.symbol==="BTCUSDT").forEach(c=>{
+      `运行配置 ${Object.values(st.configs).filter(c=>c.status==="running").length} 个 · ` +
+      `引擎 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · ${new Date().toUTCString().slice(17,25)} UTC`;
+    Object.values(st.configs||{}).forEach(c=>{
+      const box = $(c.symbol==="ETHUSDT" ? "cards-eth" : "cards-btc");
       if (!built[c.id]){ built[c.id] = true; box.appendChild(buildCard(c)); }
-      updateCard(c);
+      if (c.status !== "pending") updateCard(c);
     });
     $("foot").textContent =
-      `盘中实时预测由服务端逐点驱动（forming bar 每 2s 快照） · bar 收盘冻结为最终值进账本 · 展示价为浏览器直连币安 WS`;
+      `实时预测每 2s 逐点更新（forming bar） · 收盘冻结进账本（REST 权威判定，与回放口径一致） · 顶部价格为浏览器直连币安 WS`;
   }catch(e){ $("foot").textContent = "state 拉取失败: "+e; }
 }
 tick(); setInterval(tick, 1000);

@@ -31,6 +31,23 @@ def main() -> None:
     # 后续从 Kaggle 导出新模型后，在这里追加 Config 即可点亮新格子。
     cfgs = [Config("btc_h15wd", "BTCUSDT", BASE / "models" / "h15wd")]
 
+    # 规划中的格子：先占位展示状态（实验总结 §1/§47.12 定稿口径，禁上格子不列）
+    planned = [
+        ("btc_h3ob",  "BTCUSDT", "BTC 1m→3m（订单簿）",   "三期：需盘口数据通道"),
+        ("btc_h10",   "BTCUSDT", "BTC 1m→10m（基线）",    "二期：Kaggle 导出模型后点亮"),
+        ("btc_h30",   "BTCUSDT", "BTC 1m→30m（精品腿）",  "二期：Kaggle 导出模型后点亮"),
+        ("btc_h15we", "BTCUSDT", "BTC 1m→15m 周末专模",   "二期：未确认档"),
+        ("eth_h15",   "ETHUSDT", "ETH 1m→15m（全周）",    "二期：Kaggle 导出模型后点亮"),
+    ]
+    for cid, sym, label, note in planned:
+        state["configs"][cid] = {
+            "id": cid, "symbol": sym, "label": label, "note": note,
+            "status": "pending", "thr": None, "payout": None, "horizon": None,
+            "p": None, "dir": None, "signal": False, "last_bar_close_ms": None,
+            "open": [], "history": [], "roll": [],
+            "stats": {"total": 0, "long": 0, "short": 0, "wins": 0, "winrate": None},
+        }
+
     engine = Engine(cfgs, state, lock, BASE / "logs")
     start_server(state, lock, PORT, BASE / "static")
     print(f"bt_web up on :{PORT}", flush=True)
