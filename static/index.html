@@ -146,7 +146,7 @@ function buildCard(st){
         <span class="badge sig" id="sig-${st.id}" style="display:none">信号</span>
         <span class="badge" id="stat-${st.id}">--</span>
       </span></div>
-    <div class="row">
+    <div class="row" id="lrow-${st.id}">
       <span><span class="lbl" style="font-size:11px;color:var(--dim)">实时 </span>
         <span class="live_p" id="lp-${st.id}">--</span></span>
       <span class="kv" id="ldir-${st.id}" style="font-size:13px">--</span>
@@ -172,9 +172,18 @@ const DIR = DIR_TXT;
 function updateCard(st){
   const id = st.id;
   const stat = $("stat-"+id);
-  const statusTxt = STATUS_TXT[st.status] || st.status;
-  if (stat.textContent !== statusTxt){ stat.textContent = statusTxt; stat.className = "badge " + (STATUS_CLS[st.status]||""); }
+  // 交易日判断（UTC 星期，与引擎收盘闸门口径一致）：非今日交易日显示「今日休」
+  const wd = new Date().getUTCDay();   // 0=周日 … 6=周六
+  const dayActive = !st.days_mode || st.days_mode === "all"
+    || (st.days_mode === "workday" ? wd >= 1 && wd <= 5 : wd === 0 || wd === 6);
+  const statusTxt = dayActive ? (STATUS_TXT[st.status] || st.status)
+    : "今日休（" + (st.days_mode === "weekend" ? "周末模型" : "工作日模型") + "）";
+  if (stat.textContent !== statusTxt){
+    stat.textContent = statusTxt;
+    stat.className = "badge " + (dayActive ? (STATUS_CLS[st.status]||"") : "warn");
+  }
   $("sig-"+id).style.display = st.signal ? "" : "none";
+  $("lrow-"+id).style.opacity = dayActive ? "" : ".35";
 
   // 实时（WS/轮询 forming bar）
   const lv = st.live;

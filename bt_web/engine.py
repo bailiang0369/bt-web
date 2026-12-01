@@ -116,6 +116,7 @@ class Engine:
         with self.lock:
             self.state.setdefault("configs", {})[c.id] = {
                 "id": c.id, "symbol": c.symbol,
+                "days_mode": c.days_mode,
                 "label": f"{c.symbol.replace('USDT', '')} 1m→{c.horizon}m"
                          + {"workday": "（工作日）", "weekend": "（周末）",
                             "all": "（全周）"}[c.days_mode],
