@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>事件合约实时监控 · bt_web</title>
+<style>
+  :root{
+    --bg:#0e1117; --panel:#161b22; --panel2:#1c2330; --line:#2a3140;
+    --txt:#d7dde6; --dim:#8b95a5; --up:#26a69a; --dn:#ef5350;
+    --gold:#e8b339; --blue:#4a8fd4;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--txt);font:14px/1.5 "Segoe UI",system-ui,sans-serif;padding:14px}
+  header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;flex-wrap:wrap;gap:6px}
+  header h1{font-size:18px;font-weight:600}
+  header .sub{color:var(--dim);font-size:12px}
+  .cols{display:flex;gap:14px}
+  .col{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}
+  @media(max-width:900px){.cols{flex-direction:column}}
+  .pricebar{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;
+    display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+  .pricebar .sym{font-size:16px;font-weight:700;letter-spacing:.5px}
+  .px{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+  .px .tag{font-size:11px;color:var(--dim);font-weight:400;margin-right:6px}
+  .up{color:var(--up)} .dn{color:var(--dn)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .card h2{font-size:14px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+  .badge{font-size:11px;padding:2px 8px;border-radius:10px;background:var(--panel2);color:var(--dim)}
+  .badge.ok{color:var(--up)} .badge.warn{color:var(--gold)} .badge.err{color:var(--dn)}
+  .badge.sig{color:#000;background:var(--gold);font-weight:700}
+  .pred{display:flex;gap:10px;margin:8px 0;flex-wrap:wrap}
+  .pred .box{flex:1;min-width:110px;background:var(--panel2);border-radius:8px;padding:8px 10px}
+  .pred .lbl{font-size:11px;color:var(--dim)}
+  .pred .val{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+  .bar{height:8px;background:var(--panel2);border-radius:4px;margin:6px 0;position:relative;overflow:hidden}
+  .bar .fill{position:absolute;top:0;bottom:0;left:0;background:linear-gradient(90deg,#3a4150,#4a8fd4)}
+  .bar .thr-mark{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--gold)}
+  .cd{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center;padding:6px 0}
+  .stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .stats div{flex:1;min-width:86px;background:var(--panel2);border-radius:8px;padding:6px 8px;text-align:center}
+  .stats .lbl{font-size:11px;color:var(--dim)}
+  .stats .num{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
+  th{color:var(--dim);text-align:left;font-weight:500;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:4px 6px;border-bottom:1px solid #1f2530;font-variant-numeric:tabular-nums;white-space:nowrap}
+  tr:hover td{background:var(--panel2)}
+  .placeholder{color:var(--dim);text-align:center;padding:28px 10px;font-size:13px}
+  canvas{width:100%;height:110px;display:block}
+  .footer{color:var(--dim);font-size:11px;margin-top:14px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>事件合约实时监控 <span style="color:var(--dim);font-size:12px">bt_web · serv00</span></h1>
+  <span class="sub" id="meta">引擎启动中…</span>
+</header>
+<div class="cols">
+  <div class="col" id="col-btc">
+    <div class="pricebar"><span class="sym">BTC / USDT</span>
+      <span><span class="px"><span class="tag">现货</span><span id="p-bs">--</span></span>
+            <span class="px"><span class="tag">合约</span><span id="p-bf">--</span></span></span>
+    </div>
+    <div id="cards-btc"></div>
+  </div>
+  <div class="col" id="col-eth">
+    <div class="pricebar"><span class="sym">ETH / USDT</span>
+      <span><span class="px"><span class="tag">现货</span><span id="p-es">--</span></span>
+            <span class="px"><span class="tag">合约</span><span id="p-ef">--</span></span></span>
+    </div>
+    <div class="card"><h2>ETH 格子（二期点亮）<span class="badge">等待模型导出</span></h2>
+      <div class="placeholder">ETH 1m→15m 全周通用配置需先在 Kaggle 跑 h15wdexp 导出模型<br>
+      届时此处显示：当前预测 / 阈值 / 倒计时 / 历史 / 胜率曲线</div>
+    </div>
+  </div>
+</div>
+<div class="footer" id="foot">--</div>
+
+<script>
+// ---------- 浏览器直连币安 WS：亚秒级实时价（不占 serv00 资源） ----------
+function connect(url, onmsg){
+  const ws = new WebSocket(url);
+  ws.onmessage = e => onmsg(JSON.parse(e.data));
+  ws.onclose = () => setTimeout(()=>connect(url,onmsg), 3000);
+}
+function setPx(id, v, old){
+  const el = document.getElementById(id);
+  if(v == null) return;
+  const o = el.dataset.v ? parseFloat(el.dataset.v) : null;
+  el.textContent = v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
+  el.className = "px " + (o==null ? "" : (v>=o ? "up":"dn"));
+  el.dataset.v = v;
+}
+connect("wss://stream.binance.com:9443/ws/btcusdt@bookTicker", m => setPx("p-bs", parseFloat(m.b)));
+connect("wss://stream.binance.com:9443/ws/ethusdt@bookTicker", m => setPx("p-es", parseFloat(m.b)));
+connect("wss://fstream.binance.com/ws/btcusdt@markPrice@1s",  m => setPx("p-bf", parseFloat(m.p)));
+connect("wss://fstream.binance.com/ws/ethusdt@markPrice@1s",  m => setPx("p-ef", parseFloat(m.p)));
+
+// ---------- 工具 ----------
+const fmtT = ms => { const d = new Date(ms); const p = n => String(n).padStart(2,"0");
+  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`; };
+const fmtP = (v,d=2) => v==null ? "--" : Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
+const fmtWr = v => v==null ? "--" : (100*v).toFixed(1)+"%";
+const DIR = d => d===1 ? '<span class="up">多 ▲</span>' : '<span class="dn">空 ▼</span>';
+
+// ---------- 倒计时 ----------
+setInterval(()=>{
+  document.querySelectorAll("[data-cd]").forEach(el=>{
+    const target = +el.dataset.cd; if(!target) return;
+    const s = Math.max(0, Math.ceil((target - Date.now())/1000));
+    el.textContent = `本根K结束 ${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
+  });
+}, 250);
+
+// ---------- 胜率曲线 ----------
+function drawCurve(canvas, roll){
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width = canvas.clientWidth * devicePixelRatio;
+  const H = canvas.height = canvas.clientHeight * devicePixelRatio;
+  ctx.clearRect(0,0,W,H);
+  if(!roll || roll.length < 2) return;
+  const xs = roll.map(r=>r.i), ys = roll.map(r=>r.wr);
+  const x0 = xs[0], x1 = xs[xs.length-1], pad = 8*devicePixelRatio;
+  const X = i => pad + (i-x0)/(Math.max(1,x1-x0)) * (W-2*pad);
+  const Y = v => H - pad - (v-0.3)/(0.9-0.3) * (H-2*pad);   // 30%~90% 区间
+  // 50% 与平衡线参考
+  for(const [v,c,lbl] of [[0.5,"#3a4150",""],[0.544,"#e8b339","平衡线 54.4%"]]){
+    ctx.strokeStyle=c; ctx.setLineDash(v<0.6?[4,4]:[]); ctx.beginPath(); ctx.moveTo(pad,Y(v)); ctx.lineTo(W-pad,Y(v)); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.strokeStyle="#4a8fd4"; ctx.lineWidth=1.5*devicePixelRatio; ctx.beginPath();
+  roll.forEach((r,k)=> k?ctx.lineTo(X(r.i),Y(r.wr)):ctx.moveTo(X(r.i),Y(r.wr)));
+  ctx.stroke();
+  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
+  ctx.fillText("滚动20单胜率", pad, 12*devicePixelRatio);
+}
+
+// ---------- 渲染 ----------
+function renderCard(st){
+  const sig = st.signal;
+  const pPct = st.p==null ? 0 : Math.abs(st.p-0.5);           // |p-0.5| 进度
+  const thrPct = Math.min(100, (pPct/st.thr)*50);             // 阈值线位置（p=0.5±thr → 50%）
+  const statusCls = st.status==="running" ? "ok" : (st.status==="expired" ? "warn" : "err");
+  const statusTxt = {running:"运行中", starting:"启动中", error:"异常", expired:"模型过期"}[st.status] || st.status;
+  const s = st.stats;
+  const openRows = (st.open||[]).map(o=>`
+    <tr><td>${fmtT(o.bar_close_ms-60000)}</td><td>${DIR(o.dir)}</td>
+        <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("");
+  const histRows = [...(st.history||[])].reverse().slice(0,30).map(h=>`
+    <tr><td>${fmtT(h.open_ms)}</td><td>${DIR(h.dir)}</td>
+        <td>${fmtP(h.anchor)}</td><td>${fmtP(h.settle_close)}</td>
+        <td>${h.win?'<span class="up">胜 ✔</span>':'<span class="dn">负 ✘</span>'}</td></tr>`).join("");
+  return `
+  <div class="card">
+    <h2>${st.label}
+      <span>
+        ${sig?'<span class="badge sig">信号中</span>':''}
+        <span class="badge ${statusCls}">${statusTxt}</span>
+      </span>
+    </h2>
+    <div class="pred">
+      <div class="box"><div class="lbl">当前预测概率 p（&gt;0.5 看涨）</div>
+        <div class="val" style="color:${st.p==null?'inherit':(st.dir?'var(--up)':'var(--dn)')}">${st.p==null?'--':st.p.toFixed(4)}</div></div>
+      <div class="box"><div class="lbl">触发阈值 |p−0.5| ≥</div><div class="val">${st.thr.toFixed(5)}</div></div>
+      <div class="box"><div class="lbl">当前 |p−0.5|</div>
+        <div class="val" style="color:${sig?'var(--gold)':'var(--dim)'}">${st.p==null?'--':Math.abs(st.p-0.5).toFixed(5)}</div></div>
+    </div>
+    <div class="bar"><div class="fill" style="width:${Math.min(100,pPct*200)}%"></div>
+      <div class="thr-mark" style="left:50%"></div></div>
+    <div class="cd" data-cd="${st.next_bar_close_ms||''}">本根K结束 --:--</div>
+    <div class="stats">
+      <div><div class="lbl">总信号</div><div class="num">${s.total}</div></div>
+      <div><div class="lbl">多 / 空</div><div class="num">${s.long} / ${s.short}</div></div>
+      <div><div class="lbl">胜率</div><div class="num" style="color:${s.winrate==null?'inherit':(s.winrate>=0.544?'var(--up)':'var(--dn)')}">${fmtWr(s.winrate)}</div></div>
+      <div><div class="lbl">赔付率</div><div class="num">${st.payout}</div></div>
+    </div>
+    <canvas id="cv-${st.id}"></canvas>
+    ${st.open && st.open.length ? `
+    <h2 style="margin-top:10px">当前持仓 <span class="badge">${st.open.length} 单</span></h2>
+    <table><tr><th>开单时间</th><th>方向</th><th>锚定价</th><th>p</th><th>预计结算</th></tr>${openRows}</table>`:''}
+    <h2 style="margin-top:10px">预测历史（最近 30 条）</h2>
+    ${histRows ? `<table><tr><th>开单时间</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>${histRows}</table>`
+               : '<div class="placeholder">暂无已结算信号</div>'}
+  </div>`;
+}
+
+async function tick(){
+  try{
+    const st = await (await fetch("/api/state")).json();
+    document.getElementById("meta").textContent =
+      `引擎已运行 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · ${new Date().toUTCString().slice(17,25)} UTC`;
+    const btc = Object.values(st.configs||{}).filter(c=>c.symbol==="BTCUSDT");
+    document.getElementById("cards-btc").innerHTML =
+      btc.map(renderCard).join("") ||
+      '<div class="card"><div class="placeholder">无 BTC 配置</div></div>';
+    btc.forEach(c=>{ const cv = document.getElementById("cv-"+c.id);
+      if(cv) drawCurve(cv, c.roll); });
+    document.getElementById("foot").textContent =
+      `实时价为浏览器直连币安 WS · 决策链为服务端 REST（bar 收盘判定，与回放口径一致）`;
+  }catch(e){ document.getElementById("foot").textContent = "state 拉取失败: "+e; }
+}
+tick(); setInterval(tick, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""serv00 实时预测 engine（纯标准库，口径对齐 paper_runner.py）。
+
+职责：
+  - 预热：REST 拉 5 天 BTCUSDT 1m K 线（合约+现货，币安 REST 在 serv00/波兰可用）；
+  - 每分钟 bar close 后 +2s：增量拉 bar → featport 特征 → lgb_txt 5seed 推理
+    → 阈值/冷却/槽位/工作日/有效期闸门 → 记 paper 单（JSONL）；
+  - 到期结算：t+H 根 bar 的 um close vs 锚定价，win/loss 记账；
+  - 每 5s 轮询 BTC/ETH 现货+合约 ticker 更新展示价；
+  - 全程更新共享 state（server 线程读取渲染）。
+
+纪律（与 paper_runner / §47.18 回放一致）：特征口径 featport 已过逐位校验（PARITY_OK）；
+锚价 = 信号 bar 的 um close；结算价 = t+H bar 的 um close；过了 meta.valid_until_ms 拒绝开新单。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from .featport import FeatureEngine
+from .lgb_txt import Ensemble
+
+MS_MIN = 60_000
+FAPI = "https://fapi.binance.com"
+SPOT_API = "https://api.binance.com"
+ROLL_BARS = 8000          # 内存保留 bar 数（maslope1440 需要 2880，留余量）
+BAR_DELAY_MS = 2_000      # bar close 后等待数据就绪
+WARM_BARS = 6_000         # 预热最少行数（>2880 即可出特征，越接近 8000 越稳）
+
+
+def log(msg: str) -> None:
+    print(f"[{dt.datetime.now(dt.timezone.utc).strftime('%m-%d %H:%M:%S')}] {msg}",
+          flush=True)
+
+
+def fetch_klines(base_url: str, path: str, symbol: str, end_ms, limit: int) -> list:
+    params = dict(symbol=symbol, interval="1m", limit=limit)
+    if end_ms is not None:
+        params["endTime"] = end_ms
+    q = urllib.parse.urlencode(params)
+    with urllib.request.urlopen(f"{base_url}{path}?{q}", timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def to_row(um: list, sp: list) -> tuple | None:
+    """REST 原始行 → featport.feed 的 7 元组（close_time 归一化 = open+60000）。"""
+    open_time = int(um[0])
+    return (open_time + MS_MIN, float(um[4]), float(sp[4]),
+            float(um[9]), float(um[5]) - float(um[9]),
+            float(sp[9]), float(sp[5]) - float(sp[9]))
+
+
+class Config:
+    """一个格子 = 一个 Config（一期只有 h15wd，后续从 Kaggle 导出新模型再挂）。"""
+
+    def __init__(self, cfg_id: str, symbol: str, models_dir: Path,
+                 workday_only: bool = True, slots: int = 10, cooldown_min: int = 15):
+        self.id = cfg_id
+        self.symbol = symbol
+        self.workday_only = workday_only
+        self.slots = slots
+        self.cooldown_min = cooldown_min
+        self.meta = json.loads((models_dir / "meta.json").read_text(encoding="utf-8"))
+        self.thr = float(self.meta["thr"])
+        self.horizon = int(self.meta["horizon"])
+        self.payout = float(self.meta["payout"])
+        self.valid_until = int(self.meta["valid_until_ms"])
+        self.feats = self.meta["feats"]
+        files = [models_dir / "models" / f"m{i}.txt"
+                 for i in range(len(self.meta["seeds"]))]
+        self.ensemble = Ensemble([str(f) for f in files])
+
+
+class Engine:
+    def __init__(self, configs: list[Config], state: dict, lock: threading.Lock,
+                 log_dir: Path):
+        self.cfgs = configs
+        self.state = state
+        self.lock = lock
+        self.log_dir = log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.started = time.time() * 1000
+        for c in configs:
+            self._init_config_state(c)
+        self._load_history()
+        self.runners: dict[str, _Runner] = {}
+        for c in configs:
+            r = _Runner(c, state, lock, log_dir)
+            self.runners[c.id] = r
+            threading.Thread(target=r.run, name=f"runner-{c.id}", daemon=True).start()
+        threading.Thread(target=self._price_loop, name="prices", daemon=True).start()
+
+    # ---------- state ----------
+    def _init_config_state(self, c: Config):
+        with self.lock:
+            self.state.setdefault("configs", {})[c.id] = {
+                "id": c.id, "symbol": c.symbol,
+                "label": f"{c.symbol.replace('USDT', '')} 1m→{c.horizon}m"
+                         + ("（工作日）" if c.workday_only else "（全周）"),
+                "thr": c.thr, "payout": c.payout, "horizon": c.horizon,
+                "status": "starting", "p": None, "dir": None,
+                "signal": False, "last_bar_close_ms": None,
+                "valid_until": c.valid_until,
+                "open": [], "history": [], "roll": [],
+                "stats": {"total": 0, "long": 0, "short": 0, "wins": 0, "winrate": None},
+            }
+
+    def _load_history(self):
+        """从 JSONL 恢复历史（跨重启保留战绩）。"""
+        for c in self.cfgs:
+            path = self.log_dir / f"entries_{c.id}.jsonl"
+            entries: dict[int, dict] = {}
+            hist: list[dict] = []
+            if path.exists():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if rec.get("type") == "entry":
+                        entries[rec["bar_close_ms"]] = rec
+                    elif rec.get("type") == "settle":
+                        e = entries.get(rec["bar_close_ms"], {})
+                        hist.append({
+                            "open_ms": rec["bar_close_ms"], "dir": rec["dir"],
+                            "p": rec.get("p", e.get("p")), "thr": rec.get("thr", e.get("thr")),
+                            "anchor": rec["anchor"], "settle_ms": rec["settle_ms"],
+                            "settle_close": rec["settle_close"], "win": rec["win"],
+                        })
+            hist.sort(key=lambda x: x["settle_ms"])
+            st = self.state["configs"][c.id]
+            with self.lock:
+                st["history"] = hist[-200:]
+                self._recompute_stats(c.id)
+
+    def _recompute_stats(self, cfg_id: str):
+        st = self.state["configs"][cfg_id]
+        hist = st["history"]
+        total = len(hist)
+        wins = sum(1 for h in hist if h["win"])
+        st["stats"] = {
+            "total": total,
+            "long": sum(1 for h in hist if h["dir"] == 1),
+            "short": sum(1 for h in hist if h["dir"] == 0),
+            "wins": wins,
+            "winrate": (wins / total) if total else None,
+        }
+        # 滚动 20 单胜率曲线
+        W = 20
+        roll = []
+        for i in range(1, total + 1):
+            seg = hist[max(0, i - W):i]
+            roll.append({"i": i, "wr": sum(1 for x in seg if x["win"]) / len(seg)})
+        st["roll"] = roll[-300:]
+
+    # ---------- 价格轮询 ----------
+    def _price_loop(self):
+        while True:
+            try:
+                sp = json.loads(urllib.request.urlopen(
+                    SPOT_API + "/api/v3/ticker/price?symbols="
+                    + urllib.parse.quote('["BTCUSDT","ETHUSDT"]'), timeout=10).read())
+                fu = json.loads(urllib.request.urlopen(
+                    FAPI + "/fapi/v1/ticker/price", timeout=10).read())
+                spot = {x["symbol"]: float(x["price"]) for x in sp}
+                fut = {x["symbol"]: float(x["price"]) for x in fu}
+                with self.lock:
+                    self.state["prices"] = {
+                        "btc_spot": spot.get("BTCUSDT"), "btc_fut": fut.get("BTCUSDT"),
+                        "eth_spot": spot.get("ETHUSDT"), "eth_fut": fut.get("ETHUSDT"),
+                        "ts": int(time.time() * 1000),
+                    }
+            except Exception as e:
+                log(f"价格轮询异常: {e!r}")
+            time.sleep(5)
+
+
+class _Runner:
+    """单配置执行循环（结构对齐 paper_runner.main）。"""
+
+    def __init__(self, c: Config, state: dict, lock: threading.Lock, log_dir: Path):
+        self.c = c
+        self.state = state
+        self.lock = lock
+        self.log_path = log_dir / f"entries_{c.id}.jsonl"
+        self.eng: FeatureEngine | None = None
+        self.raw_um: list = []
+        self.raw_sp: list = []
+        self.open_pos: list[dict] = []
+        self.last_entry_ms = 0
+        self.seen: set[int] = set()
+        self._fed_cts: set[int] = set()   # 已喂入特征引擎的 close_time（防重复喂）
+
+    # ---------- state helpers ----------
+    def st(self) -> dict:
+        return self.state["configs"][self.c.id]
+
+    def put(self, **kw):
+        with self.lock:
+            self.st().update(kw)
+
+    def jlog(self, rec: dict):
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # ---------- 数据 ----------
+    def warm_up(self):
+        log(f"[{self.c.id}] 预热拉取 {ROLL_BARS} 根 1m K 线（um + spot）……")
+        um = fetch_klines(FAPI, "/fapi/v1/klines", self.c.symbol, None, 1500)
+        while len(um) < ROLL_BARS:
+            older = fetch_klines(FAPI, "/fapi/v1/klines", self.c.symbol, um[0][0] - 1, 1500)
+            if not older:
+                break
+            um = older + um
+        sp = fetch_klines(SPOT_API, "/api/v3/klines", self.c.symbol, None, 1000)
+        while len(sp) < ROLL_BARS:
+            older = fetch_klines(SPOT_API, "/api/v3/klines", self.c.symbol, sp[0][0] - 1, 1000)
+            if not older:
+                break
+            sp = older + sp
+        self.raw_um, self.raw_sp = um[-ROLL_BARS:], sp[-ROLL_BARS:]
+        self.eng = FeatureEngine()
+        fed = 0
+        boundary = (int(time.time() * 1000) // MS_MIN) * MS_MIN  # 最近完整 bar 的 close_time
+        sp_map = {int(r[0]): r for r in self.raw_sp}
+        for u in self.raw_um:
+            s = sp_map.get(int(u[0]))
+            if s is None:
+                continue
+            row = to_row(u, s)
+            if row[0] > boundary:   # forming bar 不入缓冲区
+                continue
+            self.eng.feed(*row)
+            self._fed_cts.add(row[0])
+            fed += 1
+        log(f"[{self.c.id}] 预热完成 um={len(um)} spot={len(sp)} fed={fed}")
+
+    def append_bar(self, bar_close_ms: int):
+        """增量拉 bar 并喂入特征引擎。只喂 close_time <= bar_close_ms 的完整 bar，
+        forming bar 绝不入缓冲区（会污染滚动窗口）。"""
+        self.raw_um += fetch_klines(FAPI, "/fapi/v1/klines", self.c.symbol, None, 3)
+        self.raw_sp += fetch_klines(SPOT_API, "/api/v3/klines", self.c.symbol, None, 3)
+        self.raw_um = self.raw_um[-ROLL_BARS:]
+        self.raw_sp = self.raw_sp[-ROLL_BARS:]
+        sp_map = {int(r[0]): r for r in self.raw_sp[-10:]}
+        for u in self.raw_um[-10:]:
+            s = sp_map.get(int(u[0]))
+            if s is None:
+                continue
+            row = to_row(u, s)
+            if row[0] <= bar_close_ms and row[0] not in self._fed_cts:
+                self.eng.feed(*row)
+                self._fed_cts.add(row[0])
+
+    # ---------- 主循环 ----------
+    def run(self):
+        c = self.c
+        while True:
+            try:
+                if self.eng is None:
+                    try:
+                        self.warm_up()
+                        self.put(status="running")
+                    except Exception as e:
+                        log(f"[{c.id}] 预热失败: {e!r}，60s 重试")
+                        self.put(status="error")
+                        time.sleep(60)
+                        continue
+
+                now_ms = int(time.time() * 1000)
+
+                # 1) 结算到期持仓
+                self.settle_due(now_ms)
+
+                # 2) 定位最近一根已收盘的 bar（close_time = open + 60000）
+                bar_close_ms = (now_ms // MS_MIN) * MS_MIN
+                self.put(next_bar_close_ms=bar_close_ms + MS_MIN)  # 前端倒计时 = forming bar 收盘
+                wake = bar_close_ms + BAR_DELAY_MS
+                if now_ms < wake:
+                    time.sleep(min(wake - now_ms, 30_000) / 1000)
+                    continue
+                if bar_close_ms in self.seen:
+                    # 本分钟已处理过，睡到下一根 close+2s（分片睡眠，便于及时退出）
+                    sleep_s = ((bar_close_ms + MS_MIN + BAR_DELAY_MS) - now_ms) / 1000
+                    time.sleep(min(max(sleep_s, 0.1), 30.0))
+                    continue
+
+                # 3) 增量拉 bar（最多重试 5 次，避免因数据迟滞丢信号）
+                ready = False
+                for attempt in range(5):
+                    self.append_bar(bar_close_ms)
+                    if self.eng.ready and self.eng.ct[-1] == bar_close_ms:
+                        ready = True
+                        break
+                    log(f"[{c.id}] bar {bar_close_ms} 数据未就绪（attempt {attempt + 1}），5s 重试")
+                    time.sleep(5)
+                if not ready:
+                    log(f"[{c.id}] bar {bar_close_ms} 放弃（数据 25s 未就绪）")
+                    self.seen.add(bar_close_ms)
+                    continue
+                t_data = int(time.time() * 1000)
+
+                # 4) 特征 + 推理
+                feats = self.eng.last_features()
+                t_feat = int(time.time() * 1000)
+                x = {i: feats[name] for i, name in enumerate(c.feats)}
+                p = c.ensemble.predict(x)
+                direction = int(p > 0.5)
+                t_pred = int(time.time() * 1000)
+                self.seen.add(bar_close_ms)
+                self.put(last_bar_close_ms=bar_close_ms, p=p, dir=direction,
+                         signal=abs(p - 0.5) >= c.thr, status="running")
+
+                # 5) 闸门
+                wd = dt.datetime.fromtimestamp(bar_close_ms / 1000, dt.timezone.utc).weekday() + 1
+                if c.workday_only and wd > 5:
+                    continue
+                if now_ms >= c.valid_until:
+                    self.put(status="expired")
+                    log(f"[{c.id}] 模型过有效期（{c.valid_until}），拒绝开新单")
+                    time.sleep(300)
+                    continue
+                if abs(p - 0.5) < c.thr:
+                    continue
+                ok_cd = bar_close_ms - self.last_entry_ms >= c.cooldown_min * MS_MIN
+                ok_slot = len(self.open_pos) < c.slots
+                if not ok_cd or not ok_slot:
+                    self.jlog({"type": "reject", "bar_close_ms": bar_close_ms, "p": p,
+                               "reason": "cooldown" if not ok_cd else "no_slot"})
+                    continue
+
+                # 6) paper 开单：锚价 = 信号 bar um close；记指数 close 对账
+                anchor = self.eng.close[-1]
+                try:
+                    idx = json.loads(urllib.request.urlopen(
+                        f"{FAPI}/fapi/v1/indexPriceKlines?symbol={c.symbol}"
+                        f"&interval=1m&limit=1", timeout=10).read())
+                    idx_close = float(idx[0][4])
+                except Exception:
+                    idx_close = float("nan")
+                t_submit = int(time.time() * 1000)
+                pos = dict(bar_close_ms=bar_close_ms, anchor=anchor, index_close=idx_close,
+                           dir=direction, p=p, thr=c.thr, symbol=c.symbol,
+                           submit_ms=t_submit, latency_ms=t_submit - bar_close_ms,
+                           ms_data=t_data - bar_close_ms, ms_feat=t_feat - t_data,
+                           ms_pred=t_pred - t_feat,
+                           settle_due_ms=bar_close_ms + c.horizon * MS_MIN + BAR_DELAY_MS)
+                self.open_pos.append(pos)
+                self.last_entry_ms = bar_close_ms
+                self.jlog({"type": "entry", **pos})
+                with self.lock:
+                    self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
+                                         for q in self.open_pos]
+                log(f"[{c.id}] ENTRY dir={direction} p={p:.4f} anchor={anchor:.2f} "
+                    f"latency={pos['latency_ms']}ms")
+            except Exception as e:
+                log(f"[{c.id}] 循环异常: {e!r}，60s 后重试")
+                time.sleep(60)
+
+    # ---------- 结算 ----------
+    def settle_due(self, now_ms: int):
+        c = self.c
+        for pos in [q for q in self.open_pos if now_ms >= q["settle_due_ms"]]:
+            entry_open = pos["bar_close_ms"] - MS_MIN
+            rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol,
+                                entry_open + c.horizon * MS_MIN - 1, 2)
+            if rows and rows[-1][0] == entry_open:
+                settle_close = float(rows[-1][4])
+                pos["win"] = ((settle_close > pos["anchor"]) if pos["dir"] == 1
+                              else (settle_close < pos["anchor"]))
+                pos["settle_ms"] = int(time.time() * 1000)
+                pos["settle_close"] = settle_close
+                self.jlog({"type": "settle", **{k: pos[k] for k in (
+                    "bar_close_ms", "anchor", "dir", "p", "thr", "submit_ms",
+                    "latency_ms", "settle_ms", "settle_close", "win")}})
+                with self.lock:
+                    self.st()["history"].append({
+                        "open_ms": pos["bar_close_ms"], "dir": pos["dir"], "p": pos["p"],
+                        "thr": pos["thr"], "anchor": pos["anchor"],
+                        "settle_ms": pos["settle_ms"], "settle_close": settle_close,
+                        "win": pos["win"]})
+                    self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
+                                         for q in self.open_pos if q is not pos]
+                    self._recompute_stats(c.id)
+                log(f"[{c.id}] SETTLE dir={pos['dir']} anchor={pos['anchor']:.2f} "
+                    f"settle={settle_close:.2f} → {'WIN' if pos['win'] else 'LOSS'}")
+                self.open_pos.remove(pos)
+            else:
+                pos["settle_due_ms"] += 30_000
