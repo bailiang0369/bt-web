@@ -217,8 +217,6 @@ function updateCard(st){
         <td>${h.win?'<span class="up">胜 ✔</span>':'<span class="dn">负 ✘</span>'}</td></tr>`).join("")}
       </table>` : '<div class="placeholder">暂无已结算信号</div>';
   }
-
-  drawCurve($("cv-"+id), st.roll);
 }
 
 // ---------- 胜率曲线：按钮弹出层 ----------
