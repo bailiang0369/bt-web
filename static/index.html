@@ -275,7 +275,7 @@ function renderAllHist(st){
     (c.history||[]).forEach(h => rows.push({cfg:c.label, ...h}));
     (c.open||[]).forEach(o => openRows.push({cfg:c.label, ...o}));
   });
-  rows.sort((a,b)=>b.settle_ms-a.settle_ms);
+  rows.sort((a,b)=>b.open_ms-a.open_ms);   // 按下单时间倒序（结算顺序≠下单顺序）
   openRows.sort((a,b)=>b.bar_close_ms-a.bar_close_ms);
   const sig = rows.length + ":" + (rows.length ? rows[0].settle_ms : 0)
     + "|" + openRows.length + ":" + (openRows.length ? openRows[0].bar_close_ms : 0);
