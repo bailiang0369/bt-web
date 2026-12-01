@@ -75,8 +75,12 @@
 </div>
 <div class="footer" id="foot">--</div>
 <div class="card" style="margin-top:10px">
-  <div class="hrow"><span class="name" style="font-size:13px">全部成交历史（各模型合并，最新在前）</span>
-    <span class="badge" id="hist-count">0 单</span></div>
+  <div class="hrow"><span class="name" style="font-size:13px">成交总览（各模型合并，最新在前）</span>
+    <span style="display:flex;gap:6px">
+      <span class="badge warn" id="open-count">持仓 0</span>
+      <span class="badge" id="hist-count">已结算 0</span>
+    </span></div>
+  <div id="allopen"></div>
   <div id="allhist"></div>
 </div>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;
@@ -261,17 +265,28 @@ async function tick(){
   }catch(e){ $("foot").textContent = "state 拉取失败: "+e; }
 }
 
-// ---------- 底部统一成交历史（所有模型合并，签名变化才重建） ----------
+// ---------- 底部成交总览：当前持仓 + 已结算历史（所有模型合并，签名变化才重建） ----------
 let histSigPrev = null;
 function renderAllHist(st){
-  const rows = [];
-  Object.values(st.configs||{}).forEach(c => (c.history||[]).forEach(h =>
-    rows.push({cfg:c.label, ...h})));
+  const rows = [], openRows = [];
+  Object.values(st.configs||{}).forEach(c => {
+    (c.history||[]).forEach(h => rows.push({cfg:c.label, ...h}));
+    (c.open||[]).forEach(o => openRows.push({cfg:c.label, ...o}));
+  });
   rows.sort((a,b)=>b.settle_ms-a.settle_ms);
-  const sig = rows.length + ":" + (rows.length ? rows[0].settle_ms : 0);
+  openRows.sort((a,b)=>b.bar_close_ms-a.bar_close_ms);
+  const sig = rows.length + ":" + (rows.length ? rows[0].settle_ms : 0)
+    + "|" + openRows.length + ":" + (openRows.length ? openRows[0].bar_close_ms : 0);
   if (sig === histSigPrev) return;
   histSigPrev = sig;
-  $("hist-count").textContent = rows.length + " 单";
+  $("open-count").textContent = "持仓 " + openRows.length;
+  $("open-count").style.display = openRows.length ? "" : "none";
+  $("hist-count").textContent = "已结算 " + rows.length;
+  $("allopen").innerHTML = openRows.length ? `
+    <table><tr><th>开单时间</th><th>模型</th><th>方向</th><th>锚定价</th><th>预测p</th><th>到期结算</th></tr>
+    ${openRows.map(o=>`<tr><td>${fmtT(o.bar_close_ms)}</td><td>${o.cfg}</td><td>${DIR(o.dir)}</td>
+      <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("")}
+    </table>` : "";
   $("allhist").innerHTML = rows.length ? `
     <table><tr><th>结算时间</th><th>模型</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>
     ${rows.slice(0,80).map(h=>`<tr><td>${fmtT(h.settle_ms)}</td><td>${h.cfg}</td><td>${DIR(h.dir)}</td>
