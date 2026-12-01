@@ -115,7 +115,8 @@ connect("wss://fstream.binance.com/ws/btcusdt@markPrice@1s",  "p-bf");
 connect("wss://fstream.binance.com/ws/ethusdt@markPrice@1s",  "p-ef");
 
 // ---------- 工具 ----------
-const fmtT = ms => { const d = new Date(ms); const p = n => String(n).padStart(2,"0");
+// 时间统一显示北京时间（UTC+8）；币安 bar 边界仍是 UTC，仅展示层换算
+const fmtT = ms => { const d = new Date(ms + 8*3600*1000); const p = n => String(n).padStart(2,"0");
   return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`; };
 const fmtP = (v,d=2) => v==null ? "--" : Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
 const fmtWr = v => v==null ? "--" : (100*v).toFixed(1)+"%";
@@ -253,7 +254,7 @@ async function tick(){
     const st = await (await fetch("/api/state")).json();
     $("meta").textContent =
       `运行配置 ${Object.values(st.configs).filter(c=>c.status==="running").length} 个 · ` +
-      `引擎 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · ${new Date().toUTCString().slice(17,25)} UTC`;
+      `引擎 ${Math.floor((st.engine.uptime_s||0)/60)} 分钟 · 北京时间 ${new Date(Date.now()+8*3600*1000).toUTCString().slice(17,25)}`;
     Object.values(st.configs||{}).forEach(c=>{
       const box = $(c.symbol==="ETHUSDT" ? "cards-eth" : "cards-btc");
       if (!built[c.id]){ built[c.id] = true; box.appendChild(buildCard(c)); }
