@@ -72,6 +72,7 @@ class FeatureEngine:
         self.um: deque = deque(maxlen=KEEP_CLOSE)          # um 主动失衡
         self.div: deque = deque(maxlen=KEEP_CLOSE)         # um-spot 失衡差
         self.n = 0
+        self._prov = False                                  # 是否有未提交的临时行
 
     def feed(self, ct: int, close: float, spot_close: float,
              um_buy: float, um_sell: float, spot_buy: float, spot_sell: float) -> None:
@@ -98,6 +99,31 @@ class FeatureEngine:
     @property
     def ready(self) -> bool:
         return self.n >= 3000
+
+    # ---------- 临时行（forming bar 实时预测用） ----------
+    # set_provisional 反复替换当前未收盘 bar；commit 收盘后保留；discard 丢弃。
+    # 临时行与正式行占用同样的 deque 槽位，last_features 直接对其计算。
+
+    def set_provisional(self, ct: int, close: float, spot_close: float,
+                        um_buy: float, um_sell: float, spot_buy: float,
+                        spot_sell: float) -> None:
+        if self._prov:
+            self.discard_provisional()
+        self._prov = True
+        self.feed(ct, close, spot_close, um_buy, um_sell, spot_buy, spot_sell)
+
+    def discard_provisional(self) -> None:
+        if not self._prov:
+            return
+        for d in (self.ct, self.close, self.spot_close, self.ub, self.us,
+                  self.sb, self.ss, self.r1, self.basis, self.um, self.div):
+            d.pop()
+        self.n -= 1
+        self._prov = False
+
+    def commit_provisional(self) -> None:
+        """bar 收盘：临时行转正。"""
+        self._prov = False
 
     def last_features(self) -> dict:
         """返回最新一根 bar 的全部 49 列特征（键 = meta.feats 名）。"""

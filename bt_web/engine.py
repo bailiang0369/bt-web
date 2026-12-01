@@ -60,7 +60,9 @@ class Config:
     """一个格子 = 一个 Config（一期只有 h15wd，后续从 Kaggle 导出新模型再挂）。"""
 
     def __init__(self, cfg_id: str, symbol: str, models_dir: Path,
-                 workday_only: bool = True, slots: int = 10, cooldown_min: int = 15):
+                 workday_only: bool = True, slots: int = 10, cooldown_min: int = 15,
+                 live: bool = True):
+        self.live = live          # 是否启用盘中 WS 实时预测预览
         self.id = cfg_id
         self.symbol = symbol
         self.workday_only = workday_only
@@ -190,6 +192,9 @@ class _Runner:
         self.lock = lock
         self.log_path = log_dir / f"entries_{c.id}.jsonl"
         self.eng: FeatureEngine | None = None
+        self.live_eng = FeatureEngine()      # 实时预览引擎（同一套已收盘数据）
+        self._fed_live: set[int] = set()
+        self.live_thread = None
         self.raw_um: list = []
         self.raw_sp: list = []
         self.open_pos: list[dict] = []
@@ -238,8 +243,22 @@ class _Runner:
                 continue
             self.eng.feed(*row)
             self._fed_cts.add(row[0])
+            if self.c.live:
+                self.live_eng.feed(*row)
+                self._fed_live.add(row[0])
             fed += 1
         log(f"[{self.c.id}] 预热完成 um={len(um)} spot={len(sp)} fed={fed}")
+        # 盘中实时预测线程（websockets 缺失时降级为仅 REST）
+        if self.c.live and self.live_thread is None:
+            try:
+                from .live_ws import LivePredictor
+                self.live_thread = LivePredictor(self.c, self.live_eng,
+                                                 self.state, self.lock, self.c.symbol)
+                self.live_thread.start()
+                log(f"[{self.c.id}] WS 实时预测已启动")
+            except ImportError:
+                log(f"[{self.c.id}] websockets 未安装，实时预览禁用"
+                    f"（pip install --user websockets）")
 
     def append_bar(self, bar_close_ms: int):
         """增量拉 bar 并喂入特征引擎。只喂 close_time <= bar_close_ms 的完整 bar，
@@ -257,6 +276,9 @@ class _Runner:
             if row[0] <= bar_close_ms and row[0] not in self._fed_cts:
                 self.eng.feed(*row)
                 self._fed_cts.add(row[0])
+                if self.c.live:
+                    self.live_eng.feed(*row)
+                    self._fed_live.add(row[0])
 
     # ---------- 主循环 ----------
     def run(self):

@@ -134,6 +134,60 @@ function drawCurve(canvas, roll){
   ctx.fillText("滚动20单胜率", pad, 12*devicePixelRatio);
 }
 
+// ---------- 实时预测面板（WS 盘中逐点） ----------
+function renderLive(st){
+  const lv = st.live;
+  if(!lv || lv.p == null) return `
+    <div class="card" style="background:var(--panel2)">
+      <h2>盘中实时预测 <span class="badge">WS 连接中…</span></h2>
+      <div class="placeholder">等待首条 kline 推送</div>
+    </div>`;
+  const fresh = Date.now() - lv.updated_ms < 8000;
+  return `
+  <div class="card" style="background:var(--panel2)">
+    <h2>盘中实时预测 <span style="display:flex;gap:6px">
+      ${lv.signal?'<span class="badge sig">阈值已过(预览)</span>':''}
+      <span class="badge ${fresh?'ok':'warn'}">${fresh?'● 实时':'● 停滞'}</span>
+    </span></h2>
+    <div class="pred">
+      <div class="box" style="min-width:150px"><div class="lbl">实时 p（本根K未收盘，逐点变化）</div>
+        <div class="val" style="font-size:30px;color:${lv.dir?'var(--up)':'var(--dn)'}">${lv.p.toFixed(4)}</div>
+        <div class="lbl">更新 ${new Date(lv.updated_ms).toUTCString().slice(17,25)} UTC · 本根 ${lv.n_ticks||0} 点</div></div>
+      <div class="box"><div class="lbl">实时方向</div>
+        <div class="val" style="color:${lv.dir?'var(--up)':'var(--dn)'}">${lv.dir?'看涨 ▲':'看跌 ▼'}</div></div>
+      <div class="box"><div class="lbl">实时价（合约）</div><div class="val">${fmtP(lv.px)}</div></div>
+    </div>
+    <canvas id="lv-${st.id}"></canvas>
+  </div>`;
+}
+
+function drawLive(canvas, hist){
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width = canvas.clientWidth * devicePixelRatio;
+  const H = canvas.height = canvas.clientHeight * devicePixelRatio;
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle="#8b95a5"; ctx.font=`${10*devicePixelRatio}px sans-serif`;
+  ctx.fillText("本根K内 p 值演变", 8*devicePixelRatio, 12*devicePixelRatio);
+  if(!hist || hist.length < 2) return;
+  const ps = hist.map(h=>h[1]);
+  let lo = Math.min(...ps), hi = Math.max(...ps);
+  if (hi-lo < 1e-6){ hi += 5e-4; lo -= 5e-4; }
+  const pad = 10*devicePixelRatio, top = 18*devicePixelRatio;
+  const X = i => pad + i/(hist.length-1)*(W-2*pad);
+  const Y = v => H - pad - (v-lo)/(hi-lo)*(H-pad-top);
+  // 0.5 线（若在范围内）
+  if (0.5 >= lo && 0.5 <= hi){
+    ctx.strokeStyle="#3a4150"; ctx.setLineDash([4,4]); ctx.beginPath();
+    ctx.moveTo(pad,Y(0.5)); ctx.lineTo(W-pad,Y(0.5)); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.strokeStyle="#e8b339"; ctx.lineWidth=1.5*devicePixelRatio; ctx.beginPath();
+  hist.forEach((h,i)=> i?ctx.lineTo(X(i),Y(h[1])):ctx.moveTo(X(i),Y(h[1])));
+  ctx.stroke();
+  // 最新点
+  ctx.fillStyle = ps[ps.length-1] >= 0.5 ? "#26a69a" : "#ef5350";
+  ctx.beginPath(); ctx.arc(X(hist.length-1), Y(ps[ps.length-1]), 3*devicePixelRatio, 0, 7); ctx.fill();
+}
+
 // ---------- 渲染 ----------
 function renderCard(st){
   const sig = st.signal;
@@ -167,6 +221,7 @@ function renderCard(st){
     <div class="bar"><div class="fill" style="width:${Math.min(100,pPct*200)}%"></div>
       <div class="thr-mark" style="left:50%"></div></div>
     <div class="cd" data-cd="${st.next_bar_close_ms||''}">本根K结束 --:--</div>
+    ${renderLive(st)}
     <div class="stats">
       <div><div class="lbl">总信号</div><div class="num">${s.total}</div></div>
       <div><div class="lbl">多 / 空</div><div class="num">${s.long} / ${s.short}</div></div>
@@ -193,12 +248,14 @@ async function tick(){
       btc.map(renderCard).join("") ||
       '<div class="card"><div class="placeholder">无 BTC 配置</div></div>';
     btc.forEach(c=>{ const cv = document.getElementById("cv-"+c.id);
-      if(cv) drawCurve(cv, c.roll); });
+      if(cv) drawCurve(cv, c.roll);
+      const lv = document.getElementById("lv-"+c.id);
+      if(lv && c.live) drawLive(lv, c.live.hist); });
     document.getElementById("foot").textContent =
-      `实时价为浏览器直连币安 WS · 决策链为服务端 REST（bar 收盘判定，与回放口径一致）`;
+      `盘中实时预测由服务端 WS kline 流逐点驱动 · bar 收盘后冻结为最终值进账本（REST 权威判定，与回放口径一致）`;
   }catch(e){ document.getElementById("foot").textContent = "state 拉取失败: "+e; }
 }
-tick(); setInterval(tick, 2000);
+tick(); setInterval(tick, 1000);
 </script>
 </body>
 </html>
