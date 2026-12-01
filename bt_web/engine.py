@@ -56,6 +56,28 @@ def to_row(um: list, sp: list) -> tuple | None:
             float(sp[9]), float(sp[5]) - float(sp[9]))
 
 
+def _recompute_stats(state: dict, cfg_id: str):
+    """由 state 里的 history 重算统计行与滚动胜率曲线（Engine 与 _Runner 共用）。"""
+    st = state["configs"][cfg_id]
+    hist = st["history"]
+    total = len(hist)
+    wins = sum(1 for h in hist if h["win"])
+    st["stats"] = {
+        "total": total,
+        "long": sum(1 for h in hist if h["dir"] == 1),
+        "short": sum(1 for h in hist if h["dir"] == 0),
+        "wins": wins,
+        "winrate": (wins / total) if total else None,
+    }
+    # 滚动 20 单胜率曲线
+    W = 20
+    roll = []
+    for i in range(1, total + 1):
+        seg = hist[max(0, i - W):i]
+        roll.append({"i": i, "wr": sum(1 for x in seg if x["win"]) / len(seg)})
+    st["roll"] = roll[-300:]
+
+
 class Config:
     """一个格子 = 一个 Config（一期只有 h15wd，后续从 Kaggle 导出新模型再挂）。"""
 
@@ -103,10 +125,11 @@ class Engine:
         self.started = time.time() * 1000
         for c in configs:
             self._init_config_state(c)
-        self._load_history()
+        open_restore = self._load_history()
         self.runners: dict[str, _Runner] = {}
         for c in configs:
-            r = _Runner(c, state, lock, log_dir)
+            r = _Runner(c, state, lock, log_dir,
+                        open_pos=open_restore.get(c.id, []))
             self.runners[c.id] = r
             threading.Thread(target=r.run, name=f"runner-{c.id}", daemon=True).start()
         threading.Thread(target=self._price_loop, name="prices", daemon=True).start()
@@ -128,11 +151,13 @@ class Engine:
                 "stats": {"total": 0, "long": 0, "short": 0, "wins": 0, "winrate": None},
             }
 
-    def _load_history(self):
-        """从 JSONL 恢复历史（跨重启保留战绩）。"""
+    def _load_history(self) -> dict[str, list[dict]]:
+        """从 JSONL 恢复历史与未结算持仓（跨重启保留战绩）。"""
+        open_restore: dict[str, list[dict]] = {}
         for c in self.cfgs:
             path = self.log_dir / f"entries_{c.id}.jsonl"
             entries: dict[int, dict] = {}
+            settled: set[int] = set()
             hist: list[dict] = []
             if path.exists():
                 for line in path.read_text(encoding="utf-8").splitlines():
@@ -143,6 +168,9 @@ class Engine:
                     if rec.get("type") == "entry":
                         entries[rec["bar_close_ms"]] = rec
                     elif rec.get("type") == "settle":
+                        if rec["bar_close_ms"] in settled:
+                            continue   # 历史遗留的重复 settle 记录，去重
+                        settled.add(rec["bar_close_ms"])
                         e = entries.get(rec["bar_close_ms"], {})
                         hist.append({
                             "open_ms": rec["bar_close_ms"], "dir": rec["dir"],
@@ -150,31 +178,20 @@ class Engine:
                             "anchor": rec["anchor"], "settle_ms": rec["settle_ms"],
                             "settle_close": rec["settle_close"], "win": rec["win"],
                         })
+            # 未结算的 entry → 恢复为持仓（逾期单由 runner 首轮循环补结算）
+            open_pos = [entries[k] for k in sorted(entries) if k not in settled]
             hist.sort(key=lambda x: x["settle_ms"])
             st = self.state["configs"][c.id]
             with self.lock:
                 st["history"] = hist[-200:]
+                st["open"] = [{k: v for k, v in q.items() if k != "index_close"}
+                              for q in open_pos]
                 self._recompute_stats(c.id)
+            open_restore[c.id] = open_pos
+        return open_restore
 
     def _recompute_stats(self, cfg_id: str):
-        st = self.state["configs"][cfg_id]
-        hist = st["history"]
-        total = len(hist)
-        wins = sum(1 for h in hist if h["win"])
-        st["stats"] = {
-            "total": total,
-            "long": sum(1 for h in hist if h["dir"] == 1),
-            "short": sum(1 for h in hist if h["dir"] == 0),
-            "wins": wins,
-            "winrate": (wins / total) if total else None,
-        }
-        # 滚动 20 单胜率曲线
-        W = 20
-        roll = []
-        for i in range(1, total + 1):
-            seg = hist[max(0, i - W):i]
-            roll.append({"i": i, "wr": sum(1 for x in seg if x["win"]) / len(seg)})
-        st["roll"] = roll[-300:]
+        _recompute_stats(self.state, cfg_id)
 
     # ---------- 价格轮询 ----------
     def _price_loop(self):
@@ -201,7 +218,8 @@ class Engine:
 class _Runner:
     """单配置执行循环（结构对齐 paper_runner.main）。"""
 
-    def __init__(self, c: Config, state: dict, lock: threading.Lock, log_dir: Path):
+    def __init__(self, c: Config, state: dict, lock: threading.Lock, log_dir: Path,
+                 open_pos: list[dict] | None = None):
         self.c = c
         self.state = state
         self.lock = lock
@@ -212,8 +230,8 @@ class _Runner:
         self.live_thread = None
         self.raw_um: list = []
         self.raw_sp: list = []
-        self.open_pos: list[dict] = []
-        self.last_entry_ms = 0
+        self.open_pos: list[dict] = list(open_pos or [])
+        self.last_entry_ms = max([q["bar_close_ms"] for q in self.open_pos] + [0])
         self.seen: set[int] = set()
         self._fed_cts: set[int] = set()   # 已喂入特征引擎的 close_time（防重复喂）
 
@@ -406,10 +424,11 @@ class _Runner:
     def settle_due(self, now_ms: int):
         c = self.c
         for pos in [q for q in self.open_pos if now_ms >= q["settle_due_ms"]]:
-            entry_open = pos["bar_close_ms"] - MS_MIN
-            rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol,
-                                entry_open + c.horizon * MS_MIN - 1, 2)
-            if rows and rows[-1][0] == entry_open:
+            # 回测口径 close[t]→close[t+H]：结算 bar close_time = bar_close_ms + H*60s，
+            # 其 open_time = bar_close_ms + (H-1)*60s。endTime 语义 inclusive，limit=1 恰取该 bar。
+            settle_open = pos["bar_close_ms"] + (c.horizon - 1) * MS_MIN
+            rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, 1)
+            if rows and rows[-1][0] == settle_open:
                 settle_close = float(rows[-1][4])
                 pos["win"] = ((settle_close > pos["anchor"]) if pos["dir"] == 1
                               else (settle_close < pos["anchor"]))
@@ -426,7 +445,7 @@ class _Runner:
                         "win": pos["win"]})
                     self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
                                          for q in self.open_pos if q is not pos]
-                    self._recompute_stats(c.id)
+                    _recompute_stats(self.state, c.id)
                 log(f"[{c.id}] SETTLE dir={pos['dir']} anchor={pos['anchor']:.2f} "
                     f"settle={settle_close:.2f} → {'WIN' if pos['win'] else 'LOSS'}")
                 self.open_pos.remove(pos)
