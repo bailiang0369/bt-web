@@ -55,7 +55,7 @@
 <body>
 <header>
   <h1>事件合约实时监控 <span style="color:var(--dim);font-size:12px">bt_web · serv00</span></h1>
-  <span class="sub" id="meta">引擎启动中…</span>
+  <span class="sub">本根K收盘 <span class="cd" id="cd-global">--:--</span> · <span id="meta">引擎启动中…</span></span>
 </header>
 <div class="cols">
   <div class="col" id="col-btc">
@@ -111,13 +111,12 @@ const fmtP = (v,d=2) => v==null ? "--" : Number(v).toLocaleString(undefined,{min
 const fmtWr = v => v==null ? "--" : (100*v).toFixed(1)+"%";
 const $ = id => document.getElementById(id);
 
-// ---------- 倒计时（只改文本） ----------
+// ---------- 倒计时：本地时钟直算（1m 基础K全局对齐，不依赖服务器） ----------
 setInterval(()=>{
-  document.querySelectorAll("[data-cd]").forEach(el=>{
-    const target = +el.dataset.cd; if(!target) return;
-    const s = Math.max(0, Math.ceil((target - Date.now())/1000));
-    el.textContent = `${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
-  });
+  const now = Date.now();
+  const s = Math.max(0, Math.ceil((Math.ceil(now/60000)*60000 - now)/1000));
+  $("cd-global").textContent =
+    `${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
 }, 250);
 
 // ---------- 卡片：紧凑一行式，结构只建一次 ----------
@@ -148,8 +147,6 @@ function buildCard(st){
       <span class="kv" id="ldir-${st.id}" style="font-size:13px">--</span>
       <span class="kv">阈 <b id="thr-${st.id}">--</b></span>
       <span class="kv">|p−0.5| <b id="dev-${st.id}">--</b></span>
-      <span style="flex:1"></span>
-      <span class="kv">收盘 <span class="cd" data-cd="" id="cd-${st.id}">--:--</span></span>
     </div>
     <div class="bar"><div class="fill" id="fill-${st.id}" style="width:0%"></div>
       <div class="thr-mark" style="left:50%"></div></div>
@@ -189,11 +186,7 @@ function updateCard(st){
     const dv = $("dev-"+id);
     if (dv.textContent !== dev){ dv.textContent = dev; dv.style.color = lv.signal ? "var(--gold)" : ""; }
     $("fill-"+id).style.width = Math.min(100, Math.abs(lv.p-0.5)*200) + "%";
-    const cd = $("cd-"+id), target = lv.bar_close_ms || "";
-    if (cd.dataset.cd !== String(target)) cd.dataset.cd = target;
   }
-  const cd = $("cd-"+id);
-  if (!cd.dataset.cd && st.next_bar_close_ms) cd.dataset.cd = st.next_bar_close_ms;
 
   // 统计一行
   const s = st.stats;
