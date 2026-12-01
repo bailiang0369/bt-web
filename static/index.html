@@ -79,6 +79,7 @@
     <span style="display:flex;gap:6px">
       <span class="badge warn" id="open-count">持仓 0</span>
       <span class="badge" id="hist-count">已结算 0</span>
+      <span class="badge" id="sum-count">总 0 ｜ 胜 0 ｜ 胜率 --</span>
     </span></div>
   <div id="allopen"></div>
   <div id="allhist"></div>
@@ -282,14 +283,18 @@ function renderAllHist(st){
   $("open-count").textContent = "持仓 " + openRows.length;
   $("open-count").style.display = openRows.length ? "" : "none";
   $("hist-count").textContent = "已结算 " + rows.length;
+  const wins = rows.filter(h=>h.win).length;
+  $("sum-count").textContent =
+    `总 ${rows.length} ｜ 胜 ${wins} ｜ 负 ${rows.length-wins} ｜ 胜率 ` +
+    (rows.length ? (100*wins/rows.length).toFixed(1) + "%" : "--");
   $("allopen").innerHTML = openRows.length ? `
     <table><tr><th>开单时间</th><th>模型</th><th>方向</th><th>锚定价</th><th>预测p</th><th>到期结算</th></tr>
     ${openRows.map(o=>`<tr><td>${fmtT(o.bar_close_ms)}</td><td>${o.cfg}</td><td>${DIR(o.dir)}</td>
-      <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.settle_due_ms)}</td></tr>`).join("")}
+      <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.bar_close_ms + (parseInt((o.cfg.match(/→(\d+)m/)||[0,0])[1])*60000))}</td></tr>`).join("")}
     </table>` : "";
   $("allhist").innerHTML = rows.length ? `
-    <table><tr><th>结算时间</th><th>模型</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>
-    ${rows.slice(0,80).map(h=>`<tr><td>${fmtT(h.settle_ms)}</td><td>${h.cfg}</td><td>${DIR(h.dir)}</td>
+    <table><tr><th>下单时间</th><th>模型</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>
+    ${rows.slice(0,80).map(h=>`<tr><td>${fmtT(h.open_ms)}</td><td>${h.cfg}</td><td>${DIR(h.dir)}</td>
       <td>${fmtP(h.anchor)}</td><td>${fmtP(h.settle_close)}</td>
       <td>${h.win?'<span class="up">胜 ✔</span>':'<span class="dn">负 ✘</span>'}</td></tr>`).join("")}
     </table>` : '<div class="placeholder">暂无已结算信号</div>';
