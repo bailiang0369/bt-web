@@ -256,7 +256,7 @@ def main() -> None:
               .with_columns(((pl.col("qx") / pl.col("q_sum") - pl.col("mid"))
                              / pl.col("mid") * 1e4).alias("vw0"))
               .select("bucket", "vw0"))
-        got = bid.join(v0, on="bucket", how="left").to_dicts()
+        got = bid.join(v0, on="bucket", how="left").collect().to_dicts()
         rels = {"q_bid": 0.0, "n_bid": 0.0, "vwap_bid_v0_bps": 0.0}
         for g in got:
             r = ref_day.get(int(g["bucket"]) + MS_MIN)
