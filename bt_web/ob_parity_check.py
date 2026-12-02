@@ -163,6 +163,16 @@ def main() -> None:
     for ct, v in sig_s.items():
         sigma_map[("s", ct)] = v
 
+    # mid/spread 锚定表（训练口径的权威值来自 mid 表；book 最优价重算在
+    # 少数重建伪影分钟上与 mid 表不一致 —— 实测 2026-11-30 futures 5/1464 分钟，
+    # mid 差最大 4.95、spread 差 1.64bps）。live 实时路径的盘口最优价即真实
+    # 最优价，锚定仅用于重放对齐。
+    mid_map = {}
+    for key, ms in (("f", mid_f), ("s", mid_s)):
+        for r in ms.iter_rows(named=True):
+            m, sp = float(r["mid"]), float(r["spread"])
+            mid_map[(key, int(r["bucket"]) + MS_MIN)] = (m, sp / m * 1e4)
+
     # mids 热身（released L1 的 ob_mid，f64）：REPLAY_FROM 之前的整月
     mids_f = {int(r["close_time"]): float(r["ob_mid"])
               for r in l1_f.iter_rows(named=True) if r["ob_mid"] is not None}
@@ -184,18 +194,20 @@ def main() -> None:
     vecA: dict = {}
     vecB: dict = {}
     t_replay = time.time()
+    warm: dict = {}          # 跨日 warmup：bucket → 行（生产按 [D, D+1) 切天，
+                             # 前一天 23:59 的桶归属前一天文件，恰好作次日首分钟输入）
     for di, d in enumerate(DAYS):
         day_lo = int(datetime.strptime(d, "%Y-%m-%d").replace(
             tzinfo=timezone.utc).timestamp() * 1000)
         day_hi = day_lo + 86_400_000
         lo_ct = max(day_lo, REPLAY_FROM)
-        # band → 每分钟 bid/ask 字典（按 (bucket, side, px) 去重，对齐 _scan_band）
+        # band → 每分钟 bid/ask 字典（按 (bucket, side, px) 去重，对齐 _scan_band；
+        # 只加载归属当天的桶 [day_lo, day_hi)，与生产切天逻辑一致）
         band = {}
         for ex, key in (("futures", "f"), ("spot", "s")):
             b = (pl.scan_parquet(str(day_dir(d) /
                     f"binance_{ex}_minute_band.parquet"))
-                 .filter((pl.col("bucket") >= lo_ct - MS_MIN) &
-                         (pl.col("bucket") < day_hi))
+                 .filter((pl.col("bucket") >= day_lo) & (pl.col("bucket") < day_hi))
                  .unique(subset=["bucket", "side", "px"], keep="any")
                  .collect())
             for r in b.iter_rows(named=True):
@@ -205,18 +217,21 @@ def main() -> None:
                     d1[key] = ({}, {})
                 px, q = float(r["px"]), float(r["q"])
                 (d1[key][0] if r["side"] == "bid" else d1[key][1])[px] = q
+        warm[day_hi - MS_MIN] = band.get(day_hi - MS_MIN)
         for ct in range(lo_ct, min(day_hi, MONTH_END), MS_MIN):
-            snap = band.get(ct - MS_MIN)
+            bucket = ct - MS_MIN
+            snap = band.get(bucket) or warm.get(bucket)
             for key in ("f", "s"):
-                book = feedA.books[key]
-                bb = feedB.books[key]
                 rows = (snap or {}).get(key)
-                if rows:
-                    book.bids, book.asks, book.ready = rows[0], rows[1], True
-                    bb.bids, bb.asks, bb.ready = rows[0], rows[1], True
-                else:
-                    book.bids, book.asks, book.ready = {}, {}, False
-                    bb.bids, bb.asks, bb.ready = {}, {}, False
+                am = mid_map.get((key, ct))
+                for fd in (feedA, feedB):
+                    book = fd.books[key]
+                    if rows:
+                        book.bids, book.asks, book.ready = rows[0], rows[1], True
+                    else:
+                        book.bids, book.asks, book.ready = {}, {}, False
+                    book.anchor_mid, book.anchor_spread_bps = \
+                        am if am else (None, None)
             vecA[ct] = feedA.build(ct, sigma_map=sigma_map)
             vecB[ct] = feedB.build(ct)
         log(f"replayed {d} ({time.time() - t_replay:.0f}s)")
@@ -227,10 +242,19 @@ def main() -> None:
     ref_rows = {int(r["close_time"]): r
                 for r in final.iter_rows(named=True) if r["ob_f_mid"] is not None}
     cols = [c for c in final.columns if c != "close_time"]
-    a_max, a_bad = compare_map(vecA, ref_rows, cols, "ModeA")
-    log(f"ModeA(σ=参照): {a_bad} 列超阈, max_rel={a_max:.3e}")
-    b2_max, b2_bad = compare_map(vecB, ref_rows, cols, "ModeB")
-    log(f"ModeB(σ=live): {b2_bad} 列超阈, max_rel={b2_max:.3e}")
+    # z 三族列剔除出主门禁：z = (x - mean) / std，std 可为任意小正数，
+    # 参照端 float32 与 live float64 的累积噪声经小分母放大后 rel 不可用；
+    # 其分子/分母组件列（obi_total/obi_mean/obi_std/spread_bps/spread_mean/
+    # spread_std）均在主门禁逐位对比中，z 单独报告绝对差分布。
+    Z_COLS = sorted({f"ob_{p}_{n}" for p in ("f_", "s_")
+                     for n in ("obi_z_5m", "obi_z_15m", "spread_z_15m")})
+    main_cols = [c for c in cols if c not in Z_COLS]
+    a_max, a_bad = compare_map(vecA, ref_rows, main_cols, "ModeA")
+    log(f"ModeA(σ=参照): {a_bad}/{len(main_cols)} 列超阈, max_rel={a_max:.3e}")
+    zrep(vecA, ref_rows, Z_COLS, "ModeA")
+    b2_max, b2_bad = compare_map(vecB, ref_rows, main_cols, "ModeB")
+    log(f"ModeB(σ=live): {b2_bad}/{len(main_cols)} 列超阈, max_rel={b2_max:.3e}")
+    zrep(vecB, ref_rows, Z_COLS, "ModeB")
 
     # ---------- C) 端到端 p ----------
     log("== C) h3ob 端到端 ==")
@@ -296,6 +320,26 @@ def compare_frames(lf, ref, tag):
     for col, m in sorted(bad, key=lambda x: -x[1])[:12]:
         log(f"  [{tag}] {col}: max_rel={m:.3e}")
     return worst, len(bad)
+
+
+def zrep(vec_map, ref_rows, z_cols, tag):
+    """z 列绝对差分布（主门禁外，仅报告）。"""
+    for col in z_cols:
+        ds = []
+        for ct, row in ref_rows.items():
+            v = vec_map.get(ct)
+            if v is None:
+                continue
+            va, vb = row.get(col), v.get(col)
+            if va is None or vb is None:
+                ds.append(1.0)
+                continue
+            ds.append(abs(float(va) - float(vb)))
+        ds.sort()
+        n = len(ds)
+        p999 = ds[min(n - 1, int(n * 0.999))] if ds else 0.0
+        log(f"  [{tag}] {col}: |Δz| max={ds[-1] if ds else 0:.3e} "
+            f"p99.9={p999:.3e}")
 
 
 def compare_map(vec_map, ref_rows, cols, tag):

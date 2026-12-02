@@ -76,6 +76,10 @@ class Book:
         self.chain_ok = False        # 快照后是否已建立严格增量链
         self.buf = []                # 未同步期间缓冲的事件（快照成功后回放）
         self.last_sync_try = 0.0
+        # 锚定模式（PARITY 重放专用）：mid/spread 不从盘口最优价重算，
+        # 而是用历史 mid 表的权威值（训练口径）。实时路径不设置，保持现状。
+        self.anchor_mid = None
+        self.anchor_spread_bps = None
 
     def try_sync(self):
         """REST 快照同步（60s 退避，418/429 退 10 分钟）。成功后回放缓冲事件。"""
@@ -168,9 +172,14 @@ class Book:
         if not self.ready or not self.bids or not self.asks:
             return None
         bb, ba = max(self.bids), min(self.asks)
-        mid = (bb + ba) / 2
-        if mid <= 0:
-            return None
+        if self.anchor_mid is not None:
+            mid = self.anchor_mid
+            spread_bps = self.anchor_spread_bps
+        else:
+            mid = (bb + ba) / 2
+            if mid <= 0:
+                return None
+            spread_bps = (ba - bb) / mid * 1e4
         lo, hi = mid * (1 - BAND_FRAC), mid * (1 + BAND_FRAC)
         bids = [(p, q) for p, q in self.bids.items() if lo <= p <= hi and q > 0]
         asks = [(p, q) for p, q in self.asks.items() if lo <= p <= hi and q > 0]
@@ -219,10 +228,12 @@ def l1_row(book, sigma):
             out[f"vwap_{s}_{bn}_bps"] = ((a[2] / a[0] - mid) / mid * 1e4) if a else None
     def qsum(s, bins):
         return sum(out[f"q_{s}_{b}"] for b in bins)
+    qx_tot = {}
     for s, sc in (("bid", 0), ("ask", 1)):
         q_t = qsum(s, BIN_NAMES)
         n_t = sum(out[f"n_{s}_{b}"] for b in BIN_NAMES)
         qx = sum((agg[(sc, b)][2] for b in range(5) if (sc, b) in agg), 0.0)
+        qx_tot[s] = qx
         q2 = sum((agg[(sc, b)][4] for b in range(5) if (sc, b) in agg), 0.0)
         qmax = max((agg[(sc, b)][3] for b in range(5) if (sc, b) in agg), default=0.0)
         dm = None
@@ -252,9 +263,8 @@ def l1_row(book, sigma):
     out["obi_v0"] = obi(out["q_bid_v0"], out["q_ask_v0"])
     out["obi_near"] = obi(qsum("bid", NEAR), qsum("ask", NEAR))
     out["obi_far"] = obi(qsum("bid", FAR), qsum("ask", FAR))
-    qx_a0 = agg.get((1, 0), [0.0] * 6)[2]
-    qx_b0 = agg.get((0, 0), [0.0] * 6)[2]
-    out["wmid_bps"] = (((qx_a0 / qa) * qb + (qx_b0 / qb) * qa)
+    # wmid 用「全带」两侧 VWAP（对齐训练侧 _qx_{side} 侧总量口径，不是 v0 桶）
+    out["wmid_bps"] = (((qx_tot["ask"] / qa) * qb + (qx_tot["bid"] / qb) * qa)
                        / (qb + qa) - mid) / mid * 1e4 if (qb and qa) else None
     ib = 10.0 / qsum("bid", UPTO) if qsum("bid", UPTO) else None
     ia = 10.0 / qsum("ask", UPTO) if qsum("ask", UPTO) else None
