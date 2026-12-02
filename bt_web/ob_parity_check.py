@@ -35,6 +35,11 @@ C) 端到端：两套特征分别喂 h3ob 5 seeds（bt_web.lgb_txt）→ Δp + �
 
 判据（主门禁，参照端 float32 决定下限 ~1e-7）：
   rel = |Δ|/max(1,|ref|) < 1e-5，NaN/None 位置一致 → PARITY_OK。
+  例外（绝对容差）：训练侧 band 的 q/px 为 f32，polars 同 dtype 聚合保持 f32
+  （q*px→f32、f32 sum），live 用 f64 精确求和——1e-7 相对的 f32 噪声经价格
+  尺度放大后 vwap/wmid ~1e-3 bps、经差分放大后 ddepth ~1e-4 BTC，1e-5 相对
+  门禁对这两族物理不可达，改判 |Δ| < ATOL（vwap/wmid/dwmid 3e-3 bps，
+  ddepth 1e-3 BTC）。
 
 运行：bn_bt/kaggle_launcher.py --project obparity
 （bootstrap 克隆 bn_bt + bt-web + bn_hisdata；~110MB 下载 + 约 10 分钟重放）
@@ -70,6 +75,15 @@ MONTH_END = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp() * 1000)
 T0C = MONTH_END - COMPARE_MS            # 对比窗口起点（close_time）
 REPLAY_FROM = T0C - 16 * MS_MIN         # 重放起点（15m 窗口 + 1 分钟余量）
 REL_TOL = 1e-5
+# f32 聚合噪声放大列的绝对容差（按列名子串匹配，长名优先）
+ATOL_RULES = (("dwmid", 6e-3), ("wmid", 3e-3), ("vwap", 3e-3), ("ddepth", 1e-3))
+
+
+def col_atol(col: str) -> float:
+    for k, v in ATOL_RULES:
+        if k in col:
+            return v
+    return 0.0
 
 MODELS = Path(ROOT_BN) / "paper_models" / "h3ob"
 EXCH = {"f": "binance_futures", "s": "binance_spot"}
@@ -197,7 +211,70 @@ def main() -> None:
             amb_block.add(a + i * MS_MIN)
     log(f"剔除行数（歧义 + 后 15 分钟污染带）: {len(amb_block)}")
 
-    # ---------- A) live 重放 ----------
+    # ---------- spot-check: f32 原生聚合 vs px→f64 变体 vs 发布 L1（单日 futures） ----------
+    log("== spot-check: polars 原生聚合(2026-11-27 futures) vs 发布 L1 ==")
+    _d = "2026-11-27"
+    _t0 = int(datetime.strptime(_d, "%Y-%m-%d").replace(
+        tzinfo=timezone.utc).timestamp() * 1000)
+    _fp = str(day_dir(_d) / "binance_futures_minute_band.parquet")
+    _sch = pl.scan_parquet(_fp).collect_schema()
+    log(f"band dtypes: { {k: str(v) for k, v in _sch.items()} }")
+    sig = pl.DataFrame(
+        {"bucket": [ct - MS_MIN for (kk, ct) in anchor if kk == "f"],
+         "sigma": [v[2] for (kk, ct) in anchor if kk == "f"]})
+    ref_day = {int(r["close_time"]): r for r in l1_raw["f"].iter_rows(named=True)
+               if _t0 <= int(r["close_time"]) < _t0 + 86_400_000}
+
+    def _spot(cast64: bool, tag: str):
+        lf = pl.scan_parquet(_fp).filter(
+            (pl.col("bucket") >= _t0) & (pl.col("bucket") < _t0 + 86_400_000))
+        if cast64:
+            lf = lf.with_columns(pl.col("px").cast(pl.Float64).alias("px"),
+                                 pl.col("q").cast(pl.Float64).alias("q"))
+        prep = (lf.unique(subset=["bucket", "side", "px"], keep="any")
+                .with_columns(
+                    pl.when(pl.col("side") == "ask").then(1).otherwise(0)
+                    .cast(pl.Int8).alias("sc"),
+                    (((pl.col("px") - pl.col("mid")) / pl.col("mid")) * 1e4)
+                    .abs().alias("d_bps"))
+                .join(sig.lazy(), on="bucket", how="left")
+                .with_columns((pl.col("d_bps") / pl.col("sigma")).alias("scal")))
+        e = pl.lit(4, dtype=pl.Int8)
+        for i in reversed(range(4)):
+            e = pl.when(pl.col("scal") < (1.0, 2.0, 4.0, 8.0)[i]).then(
+                pl.lit(i, dtype=pl.Int8)).otherwise(e)
+        agg = (prep.with_columns(e.alias("b"))
+               .with_columns((pl.col("sc") * 8 + pl.col("b")).cast(pl.Int16).alias("key"))
+               .group_by(["bucket", "key"]).agg(
+                   pl.col("q").sum().alias("q_sum"),
+                   pl.len().cast(pl.Int32).alias("n"),
+                   (pl.col("q") * pl.col("px")).sum().alias("qx"),
+                   pl.col("mid").first().alias("mid")))
+        bid = agg.filter(pl.col("key") < 8).group_by("bucket").agg(
+            pl.col("q_sum").sum().alias("qb"), pl.col("n").sum().alias("nb"))
+        v0 = (agg.filter(pl.col("key") % 8 == 0)
+              .with_columns(((pl.col("qx") / pl.col("q_sum") - pl.col("mid"))
+                             / pl.col("mid") * 1e4).alias("vw0"))
+              .select("bucket", "vw0"))
+        got = bid.join(v0, on="bucket", how="left").to_dicts()
+        rels = {"q_bid": 0.0, "n_bid": 0.0, "vwap_bid_v0_bps": 0.0}
+        for g in got:
+            r = ref_day.get(int(g["bucket"]) + MS_MIN)
+            if r is None:
+                continue
+            rels["q_bid"] = max(rels["q_bid"],
+                                _rel(float(r["ob_q_bid"]), float(g["qb"])))
+            rels["n_bid"] = max(rels["n_bid"],
+                                _rel(float(r["ob_n_bid"]), float(g["nb"])))
+            if g["vw0"] is not None and r["ob_vwap_bid_v0_bps"] is not None:
+                rels["vwap_bid_v0_bps"] = max(
+                    rels["vwap_bid_v0_bps"],
+                    _rel(float(r["ob_vwap_bid_v0_bps"]), float(g["vw0"])))
+        log(f"  [{tag}] vs 发布L1: " +
+            " ".join(f"{k}={v:.3e}" for k, v in rels.items()))
+
+    _spot(False, "native(f32)")
+    _spot(True, "px→f64")
     log("== A) live 重放 ==")
 
     def make_feed():
@@ -397,9 +474,13 @@ def zrep(vec_map, ref_rows, z_cols, tag):
 
 
 def compare_map(vec_map, ref_rows, cols, tag):
-    """A) live 特征 dict vs 参照行 dict，逐列统计。"""
+    """A) live 特征 dict vs 参照行 dict，逐列统计。
+
+    判过条件：rel < REL_TOL，或 |Δ| < col_atol(col)（f32 聚合噪声放大列）。
+    max_rel 只统计两种判据都不满足的格。"""
     worst, bad = 0.0, []
     for col in cols:
+        at = col_atol(col)
         m, nan_diff, n = 0.0, 0, 0
         for ct, row in ref_rows.items():
             v = vec_map.get(ct)
@@ -414,7 +495,10 @@ def compare_map(vec_map, ref_rows, cols, tag):
                     nan_diff += 1
                     m = max(m, 1.0)
                 continue
-            m = max(m, _rel(float(va), float(vb)))
+            err = abs(float(va) - float(vb))
+            r = _rel(float(va), float(vb))
+            if r > REL_TOL and not (at and err < at):
+                m = max(m, r)
         if nan_diff:
             m = max(m, float("inf"))
         if m > REL_TOL or math.isinf(m):
