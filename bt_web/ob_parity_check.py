@@ -8,6 +8,11 @@
 变量 = 纯 Python 聚合逻辑本身（l1_row 分箱聚合 + Roller 滚动），不含任何数据
 源歧义。
 
+v5 补充：训练侧 vwap/d_bps/band 过滤用的是 band 行自带的 mid 列（f32 存储），
+与 mid 表 f64 ob_mid 有 ~1e-7 相对差——重放时聚合 mid 取 band 行（anchor_agg_mid），
+ob_mid / ret / σ 仍锚定发布值。qmax_dist 的 d_at_maxq tie-break 不可复现，
+出主门禁单独报告。
+
 必须剔除的行（报告并从门禁排除）：
   1. 缺分钟行（ob_f_mid null）：live 缺分钟行滚动列为 None，参照为滚动值；
      live 从不在缺分钟行上出预测，无业务影响。
@@ -209,6 +214,7 @@ def main() -> None:
 
     vecA: dict = {}
     vecB: dict = {}
+    mid_diff = {"f": [0.0, 0], "s": [0.0, 0]}   # [max|band_mid-ob_mid|, n_diff]
     sigma_map = {kk: v[2] for kk, v in anchor.items()}   # Mode A 的 σ 注入表
     t_replay = time.time()
     warm: dict = {}          # 跨日 warmup：bucket → 行（生产按 [D, D+1) 切天）
@@ -226,9 +232,11 @@ def main() -> None:
             for r in b.iter_rows(named=True):
                 d1 = band.setdefault(int(r["bucket"]), {kk: None for kk in EXCH})
                 if d1[k] is None:
-                    d1[k] = ({}, {})
+                    d1[k] = [None, {}, {}]   # [band 自带 mid, bids, asks]
                 px, q = float(r["px"]), float(r["q"])
-                (d1[k][0] if r["side"] == "bid" else d1[k][1])[px] = q
+                if d1[k][0] is None:
+                    d1[k][0] = float(r["mid"])
+                (d1[k][1] if r["side"] == "bid" else d1[k][2])[px] = q
         warm[day_hi - MS_MIN] = band.get(day_hi - MS_MIN)
         for ct in range(lo_ct, min(day_hi, MONTH_END), MS_MIN):
             bucket = ct - MS_MIN
@@ -239,11 +247,19 @@ def main() -> None:
                 for fd in (feedA, feedB):
                     book = fd.books[k]
                     if rows:
-                        book.bids, book.asks, book.ready = rows[0], rows[1], True
+                        book.bids, book.asks, book.ready = rows[1], rows[2], True
+                        book.anchor_agg_mid = rows[0]
                     else:
                         book.bids, book.asks, book.ready = {}, {}, False
+                        book.anchor_agg_mid = None
                     if am:
                         book.anchor_mid, book.anchor_spread_bps = am[0], am[1]
+                        if rows and k == "f":
+                            dd = abs(rows[0] - am[0])
+                            if dd > mid_diff[k][0]:
+                                mid_diff[k][0] = dd
+                            if dd:
+                                mid_diff[k][1] += 1
                     else:
                         book.anchor_mid = None
                         book.anchor_spread_bps = None
@@ -251,6 +267,8 @@ def main() -> None:
             vecB[ct] = feedB.build(ct)
         log(f"replayed {d} ({time.time() - t_replay:.0f}s)")
         del band
+    log(f"band_mid vs ob_mid[f]: max|Δ|={mid_diff['f'][0]:.3e} "
+        f"n_diff={mid_diff['f'][1]}（>0 证实训练侧聚合用 band 行 mid）")
 
     # ---------- A) 对比 ----------
     log("== A0) L1 截面对比（live l1_row vs 发布 L1，隔离聚合层）==")
@@ -280,9 +298,14 @@ def main() -> None:
     # 其分子/分母组件列均在主门禁逐位对比中，z 单独报告绝对差分布。
     z_cols = sorted({f"ob_{p}_{n}" for p in ("f", "s")
                      for n in ("obi_z_5m", "obi_z_15m", "spread_z_15m")})
-    main_cols = [c for c in cols if c not in z_cols]
+    # qmax_dist 出主门禁：d_at_maxq 的 tie-break 不可复现（polars sort 非 stable、
+    # group_by 乱序），训练端同一份数据重跑两次也会不同；qmax 值本身仍在门禁内。
+    qd_cols = sorted(f"ob_{p}_qmax_dist_bps_{s}"
+                     for p in ("f", "s") for s in ("bid", "ask"))
+    main_cols = [c for c in cols if c not in z_cols and c not in qd_cols]
     a_max, a_bad = compare_map(vecA, ref_rows, main_cols, "ModeA")
     log(f"ModeA(σ=发布值): {a_bad}/{len(main_cols)} 列超阈, max_rel={a_max:.3e}")
+    compare_map(vecA, ref_rows, qd_cols, "ModeA-QD(仅报告)")
     zrep(vecA, ref_rows, z_cols, "ModeA")
     b2_max, b2_bad = compare_map(vecB, ref_rows, main_cols, "ModeB")
     log(f"ModeB(σ=live): {b2_bad}/{len(main_cols)} 列超阈, max_rel={b2_max:.3e}")

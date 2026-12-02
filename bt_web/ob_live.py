@@ -80,6 +80,7 @@ class Book:
         # 而是用历史 mid 表的权威值（训练口径）。实时路径不设置，保持现状。
         self.anchor_mid = None
         self.anchor_spread_bps = None
+        self.anchor_agg_mid = None    # PARITY 重放专用：band 行自带 mid（见 snapshot）
 
     def try_sync(self):
         """REST 快照同步（60s 退避，418/429 退 10 分钟）。成功后回放缓冲事件。"""
@@ -168,7 +169,11 @@ class Book:
         return True
 
     def snapshot(self):
-        """当前盘口 → (mid, spread_bps, bid_rows, ask_rows)；未就绪返回 None。"""
+        """当前盘口 → (mid, agg_mid, spread_bps, bid_rows, ask_rows)；未就绪 None。
+
+        agg_mid：聚合专用 mid。训练侧 vwap/d_bps/band 过滤用的是 band 行自带的
+        mid 列（f32 存储），与 mid 表的 f64 ob_mid 有 ~1e-7 相对差；PARITY 重放
+        时注入 anchor_agg_mid 逐位对齐，真实 live 无锚定时 agg_mid = mid。"""
         if not self.ready or not self.bids or not self.asks:
             return None
         bb, ba = max(self.bids), min(self.asks)
@@ -180,12 +185,13 @@ class Book:
             if mid <= 0:
                 return None
             spread_bps = (ba - bb) / mid * 1e4
-        lo, hi = mid * (1 - BAND_FRAC), mid * (1 + BAND_FRAC)
+        agg_mid = self.anchor_agg_mid if self.anchor_agg_mid is not None else mid
+        lo, hi = agg_mid * (1 - BAND_FRAC), agg_mid * (1 + BAND_FRAC)
         bids = [(p, q) for p, q in self.bids.items() if lo <= p <= hi and q > 0]
         asks = [(p, q) for p, q in self.asks.items() if lo <= p <= hi and q > 0]
         if not bids or not asks:
             return None
-        return mid, spread_bps, bids, asks
+        return mid, agg_mid, spread_bps, bids, asks
 
 
 # ---------------- L1 截面（对齐 ob_features.py） ----------------
@@ -201,11 +207,11 @@ def l1_row(book, sigma):
     snap = book.snapshot()
     if snap is None:
         return None
-    mid, spread_bps, bids, asks = snap
+    mid, agg_mid, spread_bps, bids, asks = snap
     rows = [(0, px, q) for px, q in bids] + [(1, px, q) for px, q in asks]
     agg = {}                                 # (side,b) -> [q_sum,n,qx,q_max,q2,d_at_maxq]
     for sc, px, q in rows:
-        d_bps = abs(px - mid) / mid * 1e4
+        d_bps = abs(px - agg_mid) / agg_mid * 1e4
         b = _bin(d_bps / sigma)
         a = agg.setdefault((sc, b), [0.0, 0, 0.0, 0.0, 0.0, None])
         a[0] += q
@@ -224,7 +230,7 @@ def l1_row(book, sigma):
             a = agg.get((sc, b))
             out[f"q_{s}_{bn}"] = a[0] if a else 0.0
             out[f"n_{s}_{bn}"] = a[1] if a else 0
-            out[f"vwap_{s}_{bn}_bps"] = ((a[2] / a[0] - mid) / mid * 1e4) if a else None
+            out[f"vwap_{s}_{bn}_bps"] = ((a[2] / a[0] - agg_mid) / agg_mid * 1e4) if a else None
     def qsum(s, bins):
         return sum(out[f"q_{s}_{b}"] for b in bins)
     qx_tot = {}
@@ -264,7 +270,7 @@ def l1_row(book, sigma):
     out["obi_far"] = obi(qsum("bid", FAR), qsum("ask", FAR))
     # wmid 用「全带」两侧 VWAP（对齐训练侧 _qx_{side} 侧总量口径，不是 v0 桶）
     out["wmid_bps"] = (((qx_tot["ask"] / qa) * qb + (qx_tot["bid"] / qb) * qa)
-                       / (qb + qa) - mid) / mid * 1e4 if (qb and qa) else None
+                       / (qb + qa) - agg_mid) / agg_mid * 1e4 if (qb and qa) else None
     ib = 10.0 / qsum("bid", UPTO) if qsum("bid", UPTO) else None
     ia = 10.0 / qsum("ask", UPTO) if qsum("ask", UPTO) else None
     out["impact_bid_bps_per_btc"] = ib
