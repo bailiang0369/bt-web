@@ -27,27 +27,18 @@ def main() -> None:
     state: dict = {"configs": {}, "prices": {}, "engine": {"started": time.time() * 1000}}
     lock = threading.Lock()
 
-    # 一期 + 二期配置：5 个格子全部点亮（days_mode 由 Config 自动从 meta.json 读取）。
+    # 一期 + 二期 + 三期配置：6 个格子全部点亮（days_mode 由 Config 自动从 meta.json 读取）。
+    # btc_h3ob 为订单簿模型：kind 自动识别（feats 以 ob_ 开头），走 ObRunner 特征管线。
     cfgs = [
         Config("btc_h15wd", "BTCUSDT", BASE / "models" / "h15wd"),
         Config("btc_h10",   "BTCUSDT", BASE / "models" / "h10"),
         Config("btc_h30",   "BTCUSDT", BASE / "models" / "h30wd"),
         Config("btc_h15we", "BTCUSDT", BASE / "models" / "h15_we"),
         Config("eth_h15",   "ETHUSDT", BASE / "models" / "eth_h15"),
+        Config("btc_h3ob",  "BTCUSDT", BASE / "models" / "h3ob"),
     ]
 
-    # 规划中的格子：先占位展示状态（实验总结 §1/§47.12 定稿口径，禁上格子不列）
-    planned = [
-        ("btc_h3ob", "BTCUSDT", "BTC 1m→3m（订单簿）", "三期：需盘口数据通道"),
-    ]
-    for cid, sym, label, note in planned:
-        state["configs"][cid] = {
-            "id": cid, "symbol": sym, "label": label, "note": note,
-            "status": "pending", "thr": None, "payout": None, "horizon": None,
-            "p": None, "dir": None, "signal": False, "last_bar_close_ms": None,
-            "open": [], "history": [], "roll": [],
-            "stats": {"total": 0, "long": 0, "short": 0, "wins": 0, "winrate": None},
-        }
+    # 禁上格子不列（实验总结 §1/§47.12 定稿口径）。
 
     engine = Engine(cfgs, state, lock, BASE / "logs")
     start_server(state, lock, PORT, BASE / "static")

@@ -50,6 +50,7 @@ class LivePredictor(threading.Thread):
         self.spot_url = f"wss://stream.binance.com:9443/ws/{s}@kline_1m"
         self.k = {"um": None, "sp": None}   # 两条流共同读写的最新 forming kline
         self.closed_um = None               # WS 合约 K 线收盘事件 {ct, close}（开单锚价来源）
+        self.closed_map = {}                # ct -> close（近期收盘K线，供 WS 结算）
         self.predicts = 0
 
     # ---------- 状态更新 ----------
@@ -105,8 +106,12 @@ class LivePredictor(threading.Thread):
                         if k:
                             self.k[key] = k
                             if key == "um" and k.get("x"):   # 合约 K 线收盘事件
-                                self.closed_um = {"ct": int(k["t"]) + MS_MIN,
-                                                  "close": float(k["c"])}
+                                ct = int(k["t"]) + MS_MIN
+                                self.closed_um = {"ct": ct, "close": float(k["c"])}
+                                self.closed_map[ct] = float(k["c"])
+                                if len(self.closed_map) > 240:
+                                    for old in sorted(self.closed_map)[:-120]:
+                                        del self.closed_map[old]
                             self._on_tick()
             except Exception as e:
                 log(f"[{self.c.id}] {tag} WS 断开: {e!r}，{backoff}s 后重连")

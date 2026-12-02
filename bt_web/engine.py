@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .featport import FeatureEngine
 from .lgb_txt import Ensemble
+from .ob_live import ObFeed
 
 MS_MIN = 60_000
 FAPI = "https://fapi.binance.com"
@@ -102,6 +103,8 @@ class Config:
         self.payout = float(self.meta["payout"])
         self.valid_until = int(self.meta["valid_until_ms"])
         self.feats = self.meta["feats"]
+        self.kind = ("ob" if self.feats and str(self.feats[0]).startswith("ob_")
+                     else "kline")
         files = [models_dir / "models" / f"m{i}.txt"
                  for i in range(len(self.meta["seeds"]))]
         self.ensemble = Ensemble([str(f) for f in files])
@@ -128,8 +131,9 @@ class Engine:
         open_restore = self._load_history()
         self.runners: dict[str, _Runner] = {}
         for c in configs:
-            r = _Runner(c, state, lock, log_dir,
-                        open_pos=open_restore.get(c.id, []))
+            cls = ObRunner if getattr(c, "kind", "kline") == "ob" else _Runner
+            r = cls(c, state, lock, log_dir,
+                    open_pos=open_restore.get(c.id, []))
             self.runners[c.id] = r
             threading.Thread(target=r.run, name=f"runner-{c.id}", daemon=True).start()
         threading.Thread(target=self._price_loop, name="prices", daemon=True).start()
@@ -428,15 +432,51 @@ class _Runner:
                 time.sleep(60)
 
     # ---------- 结算 ----------
+    def _closed_map(self) -> dict:
+        """WS 收盘K线表：kline runner 来自 live 线程，ob runner 来自 ob 管线。"""
+        src = getattr(self, "feed", None) or getattr(self, "live_thread", None)
+        return getattr(src, "closed_map", None) or {}
+
     def settle_due(self, now_ms: int):
         c = self.c
+        cm = self._closed_map()
         for pos in [q for q in self.open_pos if now_ms >= q["settle_due_ms"]]:
-            # 回测口径 close[t]→close[t+H]：结算 bar close_time = bar_close_ms + H*60s，
-            # 其 open_time = bar_close_ms + (H-1)*60s。一次拉 [锚定bar .. 结算bar] 全段，
-            # 用**最终价**（币安合约K线收盘后会事后修正，开单时刻 +2s 取的是临时价，
-            # 结算时锚定bar早已定稿，与回放/图表口径一致）。
-            settle_open = pos["bar_close_ms"] + (c.horizon - 1) * MS_MIN
-            anchor_open = pos["bar_close_ms"] - MS_MIN          # 信号 bar 的 open_time
+            # 回测口径 close[t]→close[t+H]。结算价优先用 WS K 线收盘推送（毫秒级），
+            # 锚定 bar 的收盘价同样从 WS 表取；REST 仅在重启后 WS 表无该 bar 时兜底。
+            settle_ct = pos["bar_close_ms"] + c.horizon * MS_MIN
+            sc = cm.get(settle_ct)
+            ac = cm.get(pos["bar_close_ms"])
+            if sc is not None:
+                if ac is not None and pos["anchor"] != ac:
+                    pos["anchor_raw"] = pos["anchor"]
+                    pos["anchor"] = ac
+                settle_close = float(sc)
+                pos["win"] = ((settle_close > pos["anchor"]) if pos["dir"] == 1
+                              else (settle_close < pos["anchor"]))
+                pos["settle_ms"] = int(time.time() * 1000)
+                pos["settle_close"] = settle_close
+                rec = {"type": "settle", "src": "ws", **{k: pos[k] for k in (
+                    "bar_close_ms", "anchor", "dir", "p", "thr", "submit_ms",
+                    "latency_ms", "settle_ms", "settle_close", "win")}}
+                if "anchor_raw" in pos:
+                    rec["anchor_raw"] = pos["anchor_raw"]
+                self.jlog(rec)
+                with self.lock:
+                    self.st()["history"].append({
+                        "open_ms": pos["bar_close_ms"], "dir": pos["dir"], "p": pos["p"],
+                        "thr": pos["thr"], "anchor": pos["anchor"],
+                        "settle_ms": pos["settle_ms"], "settle_close": settle_close,
+                        "win": pos["win"]})
+                    self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
+                                         for q in self.open_pos if q is not pos]
+                    _recompute_stats(self.state, c.id)
+                log(f"[{c.id}] SETTLE(ws) dir={pos['dir']} anchor={pos['anchor']:.2f} "
+                    f"settle={settle_close:.2f} → {'WIN' if pos['win'] else 'LOSS'}")
+                self.open_pos.remove(pos)
+                continue
+            # ---- REST 兜底（WS 表里没有该 bar：一般是重启后） ----
+            settle_open = settle_ct - MS_MIN                    # 结算 bar 的 open_time
+            anchor_open = pos["bar_close_ms"] - MS_MIN          # 锚定 bar 的 open_time
             rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, c.horizon + 1)
             if rows and rows[-1][0] == settle_open and rows[0][0] == anchor_open:
                 anchor_final = float(rows[0][4])
@@ -463,10 +503,71 @@ class _Runner:
                     self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
                                          for q in self.open_pos if q is not pos]
                     _recompute_stats(self.state, c.id)
-                log(f"[{c.id}] SETTLE dir={pos['dir']} anchor={pos['anchor']:.2f} "
+                log(f"[{c.id}] SETTLE(rest) dir={pos['dir']} anchor={pos['anchor']:.2f} "
                     f"settle={settle_close:.2f} → {'WIN' if pos['win'] else 'LOSS'}")
                 self.open_pos.remove(pos)
             else:
                 got = (f"{len(rows)}根" + (f" {rows[0][0]}..{rows[-1][0]}" if rows else "空"))
                 log(f"[{c.id}] 结算重试 bar={pos['bar_close_ms']} 取数{got}（30s后再试）")
                 pos["settle_due_ms"] += 30_000
+
+
+class ObRunner(_Runner):
+    """订单簿模型 runner（h3ob）：ob_live 特征管线驱动，复用结算/账本/闸门。
+
+    开单锚价 = um K 线 WS 收盘价（与特征同一事件，毫秒级真实成交价）；
+    结算复用 settle_due（REST 最终价，口径与回测一致）。
+    """
+
+    def run(self):
+        c = self.c
+        self.put(status="running")
+
+        def cb(ct, vec, ws_close):
+            try:
+                now_ms = int(time.time() * 1000)
+                self.settle_due(now_ms)          # 到期持仓先补结算
+                if vec.get("ob_f_mid") is None:
+                    return                       # 合约盘口未就绪，不发预测不开单
+                x = {i: vec.get(name) for i, name in enumerate(c.feats)}
+                p = c.ensemble.predict(x)
+                direction = int(p > 0.5)
+                self.put(last_bar_close_ms=ct, p=p, dir=direction,
+                         signal=abs(p - 0.5) >= c.thr, status="running")
+                # 闸门（与 kline runner 同口径）
+                wd = dt.datetime.fromtimestamp(ct / 1000, dt.timezone.utc).weekday() + 1
+                if c.days_mode == "workday" and wd > 5:
+                    return
+                if c.days_mode == "weekend" and wd < 6:
+                    return
+                if now_ms >= c.valid_until:
+                    self.put(status="expired")
+                    log(f"[{c.id}] 模型过有效期，拒绝开新单")
+                    return
+                if abs(p - 0.5) < c.thr:
+                    return
+                ok_cd = ct - self.last_entry_ms >= c.cooldown_min * MS_MIN
+                ok_slot = len(self.open_pos) < c.slots
+                if not ok_cd or not ok_slot:
+                    self.jlog({"type": "reject", "bar_close_ms": ct, "p": p,
+                               "reason": "cooldown" if not ok_cd else "no_slot"})
+                    return
+                t_submit = int(time.time() * 1000)
+                pos = dict(bar_close_ms=ct, anchor=ws_close, anchor_src="ws",
+                           dir=direction, p=p, thr=c.thr, symbol=c.symbol,
+                           submit_ms=t_submit, latency_ms=t_submit - ct,
+                           settle_due_ms=ct + c.horizon * MS_MIN + BAR_DELAY_MS)
+                self.open_pos.append(pos)
+                self.last_entry_ms = ct
+                self.jlog({"type": "entry", **pos})
+                with self.lock:
+                    self.st()["open"] = [{k: v for k, v in q.items() if k != "index_close"}
+                                         for q in self.open_pos]
+                log(f"[{c.id}] ENTRY dir={direction} p={p:.4f} anchor={ws_close:.2f} "
+                    f"latency={pos['latency_ms']}ms")
+            except Exception as e:
+                log(f"[{c.id}] ob 回调异常: {e!r}")
+
+        feed = ObFeed(cb)
+        log(f"[{c.id}] 订单簿特征管线已启动")
+        feed.run_forever()

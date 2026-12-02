@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""实时订单簿特征引擎（h3ob 三期）：WS diff-depth 双市场订单簿 → 184 列特征。
+
+口径逐列对齐 bn_hisdata（features/ob_features.py + ob_rolling.py + build_ob_dataset.py）：
+- 每分钟边界取盘口快照（bucket=t = 第 t 分钟收盘时刻的盘口），±0.3% band，
+  距离 bps / 当期 σ（vol8：1/2/4/8σ 五桶）聚合出 L1 截面
+- 滚动层：ret_1m、差分(1m/5m)、5m/15m **日历窗** mean/std（跳过缺失分钟）、
+  z-score、波动档（7d/60m |1m收益| 中位数，7d 版 shift(1) 严格因果）
+- 跨所 4 列：basis / depth_ratio / spread_ratio / lead_f_s
+- 缺分钟：ob_missing=1，该行 L1 全 null，滚动窗口按日历时间跳过
+- 热身：seed/mids.csv（bn_hisdata 近 8 天 mid 序列）回填 σ 与波动中位数基准
+
+开单：um K 线 WS 收盘事件（毫秒级）→ 立即快照两所盘口 → 特征 → 集成预测。
+锚价 = WS 收盘价（真实可成交价）。结算走 REST 最终价（engine._Runner.settle_due）。
+"""
+import asyncio
+import csv
+import json
+import math
+import statistics
+import threading
+import time
+from pathlib import Path
+
+import requests
+
+MS_MIN = 60_000
+BIN_EDGES = (1.0, 2.0, 4.0, 8.0)      # vol8：距离/σ 的倍数边界（v0..v4）
+BIN_NAMES = ("v0", "v1", "v2", "v3", "v4")
+NEAR = ("v0", "v1")                   # 近层 = v0+v1
+UPTO = ("v0", "v1", "v2")             # 冲击口径 = ≤4σ
+FAR = ("v3", "v4")
+SIGMA_WINDOW = 30
+SIGMA_FLOOR = 0.5
+VOL_MULTS = (0.8, 1.0, 1.25, 1.6, 2.0)
+BAND_FRAC = 0.003                     # ±0.3% band，与训练 band 一致
+KEEP_DAYS = 8                         # 滚动历史保留天数
+SEED_CSV = Path(__file__).resolve().parent.parent / "seed" / "mids.csv"
+
+FUT_DEPTH_REST = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000"
+FUT_DEPTH_WS = "wss://fstream.binance.com/public/ws/btcusdt@depth@100ms"
+SPOT_DEPTH_REST = "https://api.binance.com/api/v3/depth?symbol=BTCUSDT&limit=1000"
+SPOT_DEPTH_WS = "wss://stream.binance.com:9443/ws/btcusdt@depth@100ms"
+UM_KLINE_WS = "wss://fstream.binance.com/market/ws/btcusdt@kline_1m"
+
+
+def log(msg):
+    print(f"[ob_live] {msg}", flush=True)
+    try:
+        p = Path(__file__).resolve().parent.parent / "logs" / "ob_live.log"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%m-%d %H:%M:%S', time.gmtime())} {msg}\n")
+    except Exception:
+        pass
+
+
+# ---------------- 订单簿维护 ----------------
+class Book:
+    """diff-depth 增量维护的本地订单簿（全价位）。"""
+
+    def __init__(self, name, rest_url, ws_url):
+        self.name = name
+        self.rest_url = rest_url
+        self.ws_url = ws_url
+        self.bids = {}
+        self.asks = {}
+        self.last_u = None
+        self.ready = False
+        self.buf = []                # 未同步期间缓冲的事件（快照成功后回放）
+        self.last_sync_try = 0.0
+
+    def try_sync(self):
+        """REST 快照同步（60s 退避，418/429 时 120s）。成功后回放缓冲事件。"""
+        if time.time() - self.last_sync_try < 60:
+            return
+        self.last_sync_try = time.time()
+        try:
+            r = requests.get(self.rest_url, timeout=10)
+            if r.status_code in (418, 429):
+                log(f"[{self.name}] REST 限频 {r.status_code}，10 分钟后重试")
+                self.last_sync_try = time.time() + 540
+                return
+            d = r.json()
+            self.bids, self.asks = {}, {}
+            for px, q in d["bids"]:
+                self.bids[float(px)] = float(q)
+            for px, q in d["asks"]:
+                self.asks[float(px)] = float(q)
+            self.last_u = int(d["lastUpdateId"])
+            self.ready = True
+            log(f"[{self.name}] depth 同步 ok last_u={self.last_u} 回放缓冲 {len(self.buf)}")
+            for ev in self.buf:
+                if not self._apply_ev(ev):
+                    break
+            self.buf = []
+        except Exception as e:
+            log(f"[{self.name}] depth 同步失败: {e}")
+
+    def apply(self, ev):
+        """未同步 → 缓冲+按退避同步；已同步 → 应用事件。断档返回 False。"""
+        if not self.ready:
+            self.buf.append(ev)
+            if len(self.buf) > 5000:
+                del self.buf[:2500]
+            self.try_sync()
+            return False
+        if not self._apply_ev(ev):
+            self.buf = []
+            return False
+        return True
+
+    def _apply_ev(self, ev):
+        pu = ev.get("pu")
+        if pu is not None:                      # 合约事件：pu 链条校验
+            if pu != self.last_u:
+                self.ready = False
+                self.need_sync = True
+                log(f"[{self.name}] pu 链断档（{pu} != {self.last_u}），重新同步")
+                return False
+        else:                                   # 现货事件：U 连续性校验
+            if int(ev["U"]) > self.last_u + 1:
+                self.ready = False
+                self.need_sync = True
+                log(f"[{self.name}] U 断档，重新同步")
+                return False
+        for px, q in ev.get("b", []):
+            px, q = float(px), float(q)
+            if q > 0:
+                self.bids[px] = q
+            else:
+                self.bids.pop(px, None)
+        for px, q in ev.get("a", []):
+            px, q = float(px), float(q)
+            if q > 0:
+                self.asks[px] = q
+            else:
+                self.asks.pop(px, None)
+        self.last_u = int(ev["u"])
+        return True
+
+    def snapshot(self):
+        """当前盘口 → (mid, spread_bps, bid_rows, ask_rows)；未就绪返回 None。"""
+        if not self.ready or not self.bids or not self.asks:
+            return None
+        bb, ba = max(self.bids), min(self.asks)
+        mid = (bb + ba) / 2
+        if mid <= 0:
+            return None
+        lo, hi = mid * (1 - BAND_FRAC), mid * (1 + BAND_FRAC)
+        bids = [(p, q) for p, q in self.bids.items() if lo <= p <= hi and q > 0]
+        asks = [(p, q) for p, q in self.asks.items() if lo <= p <= hi and q > 0]
+        if not bids or not asks:
+            return None
+        spread_bps = (ba - bb) / mid * 1e4
+        return mid, spread_bps, bids, asks
+
+
+# ---------------- L1 截面（对齐 ob_features.py） ----------------
+def _bin(scal):
+    for i, e in enumerate(BIN_EDGES):
+        if scal < e:
+            return i
+    return 4
+
+
+def l1_row(book, sigma):
+    """盘口快照 → L1 特征 dict（无前缀）；book 未就绪返回 None。"""
+    snap = book.snapshot()
+    if snap is None:
+        return None
+    mid, spread_bps, bids, asks = snap
+    rows = [(0, px, q) for px, q in bids] + [(1, px, q) for px, q in asks]
+    agg = {}                                 # (side,b) -> [q_sum,n,qx,q_max,q2,d_at_maxq]
+    for sc, px, q in rows:
+        d_bps = abs(px - mid) / mid * 1e4
+        b = _bin(d_bps / sigma)
+        a = agg.setdefault((sc, b), [0.0, 0, 0.0, 0.0, 0.0, None])
+        a[0] += q
+        a[1] += 1
+        a[2] += q * px
+        if q > a[3]:
+            a[3] = q
+            a[5] = d_bps
+        a[4] += q * q
+    def g(sc, b, i):
+        a = agg.get((sc, b))
+        return a[i] if a else None
+    out = {"mid": mid, "sigma_bps": sigma, "missing": 0}
+    for s, sc in (("bid", 0), ("ask", 1)):
+        for b, bn in enumerate(BIN_NAMES):
+            a = agg.get((sc, b))
+            out[f"q_{s}_{bn}"] = a[0] if a else 0.0
+            out[f"n_{s}_{bn}"] = a[1] if a else 0
+            out[f"vwap_{s}_{bn}_bps"] = ((a[2] / a[0] - mid) / mid * 1e4) if a else None
+    def qsum(s, bins):
+        return sum(out[f"q_{s}_{b}"] for b in bins)
+    for s, sc in (("bid", 0), ("ask", 1)):
+        q_t = qsum(s, BIN_NAMES)
+        n_t = sum(out[f"n_{s}_{b}"] for b in BIN_NAMES)
+        qx = sum((agg[(sc, b)][2] for b in range(5) if (sc, b) in agg), 0.0)
+        q2 = sum((agg[(sc, b)][4] for b in range(5) if (sc, b) in agg), 0.0)
+        qmax = max((agg[(sc, b)][3] for b in range(5) if (sc, b) in agg), default=0.0)
+        dm = None
+        best = None
+        for b in range(5):
+            a = agg.get((sc, b))
+            if a and (best is None or a[3] > best[0]):
+                best = (a[3], a[5])
+        if best and best[1] is not None:
+            dm = best[1]
+        out[f"q_{s}"] = q_t
+        out[f"n_{s}"] = n_t
+        out[f"qmax_{s}"] = qmax
+        out[f"qmax_dist_bps_{s}"] = dm
+        out[f"qmean_{s}"] = q_t / n_t if n_t else None
+        out[f"hhi_{s}"] = q2 / q_t ** 2 if q_t else None
+        out[f"qmax_ratio_{s}"] = qmax * n_t / q_t if q_t else None
+        m_ = q_t / n_t if n_t else None
+        var = q2 / n_t - (q_t / n_t) ** 2 if n_t else None
+        out[f"qcv_{s}"] = math.sqrt(var) / m_ if var is not None and m_ and var >= 0 else None
+    qb, qa = out["q_bid"], out["q_ask"]
+    nb, na = out["n_bid"], out["n_ask"]
+    def obi(b, a):
+        return (b - a) / (b + a) if (b + a) else None
+    out["spread_bps"] = spread_bps
+    out["obi_total"] = obi(qb, qa)
+    out["obi_v0"] = obi(out["q_bid_v0"], out["q_ask_v0"])
+    out["obi_near"] = obi(qsum("bid", NEAR), qsum("ask", NEAR))
+    out["obi_far"] = obi(qsum("bid", FAR), qsum("ask", FAR))
+    qx_a0 = agg.get((1, 0), [0.0] * 6)[2]
+    qx_b0 = agg.get((0, 0), [0.0] * 6)[2]
+    out["wmid_bps"] = (((qx_a0 / qa) * qb + (qx_b0 / qb) * qa)
+                       / (qb + qa) - mid) / mid * 1e4 if (qb and qa) else None
+    ib = 10.0 / qsum("bid", UPTO) if qsum("bid", UPTO) else None
+    ia = 10.0 / qsum("ask", UPTO) if qsum("ask", UPTO) else None
+    out["impact_bid_bps_per_btc"] = ib
+    out["impact_ask_bps_per_btc"] = ia
+    out["depth_conc_bid"] = qsum("bid", NEAR) / qb if qb else None
+    out["depth_conc_ask"] = qsum("ask", NEAR) / qa if qa else None
+    out["levels_ratio"] = nb / na if na else None
+    out["obi_tilt"] = (out["obi_far"] - out["obi_near"]
+                       if out["obi_far"] is not None and out["obi_near"] is not None else None)
+    out["impact_imb"] = ((ib - ia) / (ib + ia)
+                         if ib is not None and ia is not None and (ib + ia) else None)
+    return out
+
+
+# ---------------- 滚动层（对齐 ob_rolling.py） ----------------
+class Roller:
+    """单市场滚动状态：mid 序列 + 每分钟 L1 行，窗口按日历时间。"""
+
+    def __init__(self, name):
+        self.name = name
+        self.mids = {}          # ct -> mid（仅 L1 存在的分钟）
+        self.rows = {}          # ct -> L1 dict（缺失分钟存 {"missing":1}）
+        self.sigma_hist = []    # 已算出的 sigma（用于空窗兜底中位数）
+
+    def store(self, ct, row):
+        self.rows[ct] = row
+        if row.get("mid") is not None:
+            self.mids[ct] = row["mid"]
+        cutoff = ct - KEEP_DAYS * 86_400_000
+        for old in [k for k in self.rows if k < cutoff]:
+            del self.rows[old]
+        for old in [k for k in self.mids if k < cutoff]:
+            del self.mids[old]
+
+    def ret(self, ct):
+        """1m 收益（pct_change 口径，bps）；本分钟或上一分钟缺 L1 → None。"""
+        a = self.mids.get(ct)
+        b = self.mids.get(ct - MS_MIN)
+        if a is None or b is None:
+            return None
+        return (a / b - 1) * 1e4
+
+    def sigma(self, ct):
+        """σ = 过去 30 个 1m 对数收益 std（shift(1)：窗口 [ct-30m, ct-60s]）。"""
+        rs = []
+        for i in range(30):
+            m1 = self.mids.get(ct - (i + 1) * MS_MIN)
+            m0 = self.mids.get(ct - (i + 2) * MS_MIN)
+            if m1 is None or m0 is None:
+                continue
+            rs.append(math.log(m1 / m0) * 1e4)
+        if len(rs) >= SIGMA_WINDOW - 2:      # 允许极少量缺口（对齐 polars 缺口容忍）
+            s = statistics.stdev(rs)
+        else:
+            s = (statistics.median(self.sigma_hist[-500:])
+                 if self.sigma_hist else None)
+        if s is None or s < SIGMA_FLOOR:
+            s = SIGMA_FLOOR
+        self.sigma_hist.append(s)
+        if len(self.sigma_hist) > 2000:
+            del self.sigma_hist[:1000]
+        return s
+
+    def _win(self, ct, minutes):
+        """(ct - minutes, ct] 内各分钟的行（含本分钟，缺失分钟被跳过）。"""
+        for i in range(minutes):
+            r = self.rows.get(ct - i * MS_MIN)
+            if r is not None and not r.get("missing"):
+                yield ct - i * MS_MIN, r
+
+    def l2(self, ct, row):
+        """在 L1 行上补差分/滚动/z/波动档特征（键名无前缀，与 ob_f_/ob_s_ 拼接）。"""
+        ret = self.ret(ct)
+        row["ret_1m_bps"] = ret
+        prev = self.rows.get(ct - MS_MIN) or {}
+        prev5 = self.rows.get(ct - 5 * MS_MIN) or {}
+        if row.get("missing"):
+            for k in ("dobi_1m", "dobi_5m", "ddepth_bid_1m", "ddepth_ask_1m",
+                      "ddepth_bid_5m", "dwmid_1m", "dspread_1m", "rv_5m_bps",
+                      "obi_mean_5m", "obi_std_5m", "spread_mean_5m", "spread_std_5m",
+                      "impact_mean_5m", "rv_15m_bps", "obi_mean_15m", "obi_std_15m",
+                      "spread_mean_15m", "spread_std_15m", "impact_mean_15m",
+                      "obi_z_5m", "obi_z_15m", "spread_z_15m", "vol_med_7d_bps",
+                      "vol_med_60m_bps", "vol_ratio", "vol_bucket", "ret_vol_norm"):
+                row[k] = None
+            return row
+        row["dobi_1m"] = (row["obi_total"] - prev["obi_total"]
+                          if prev.get("obi_total") is not None else None)
+        row["dobi_5m"] = (row["obi_total"] - prev5["obi_total"]
+                          if prev5.get("obi_total") is not None else None)
+        for k, kk in (("ddepth_bid_1m", "q_bid"), ("ddepth_ask_1m", "q_ask")):
+            row[k] = (row[kk] - prev[kk]
+                      if prev.get(kk) is not None and row.get(kk) is not None else None)
+        p5 = self.rows.get(ct - 5 * MS_MIN) or {}
+        row["ddepth_bid_5m"] = (row["q_bid"] - p5["q_bid"]
+                                if p5.get("q_bid") is not None and row.get("q_bid") is not None
+                                else None)
+        row["dwmid_1m"] = (row["wmid_bps"] - prev["wmid_bps"]
+                           if prev.get("wmid_bps") is not None
+                           and row.get("wmid_bps") is not None else None)
+        row["dspread_1m"] = (row["spread_bps"] - prev["spread_bps"]
+                             if prev.get("spread_bps") is not None
+                             and row.get("spread_bps") is not None else None)
+
+        def win_stat(minutes, key, fn, min_n=2):
+            vals = [r[key] for _, r in self._win(ct, minutes) if r.get(key) is not None]
+            return fn(vals) if len(vals) >= min_n else None
+
+        mean = lambda v: sum(v) / len(v)
+        def std(v):
+            if len(v) < 2:
+                return None
+            m = sum(v) / len(v)
+            return math.sqrt(sum((x - m) ** 2 for x in v) / (len(v) - 1))
+        for lbl, minutes in (("5m", 5), ("15m", 15)):
+            row[f"rv_{lbl}_bps"] = win_stat(minutes, "ret_1m_bps", std)
+            row[f"obi_mean_{lbl}"] = win_stat(minutes, "obi_total", mean, 1)
+            row[f"obi_std_{lbl}"] = win_stat(minutes, "obi_total", std)
+            row[f"spread_mean_{lbl}"] = win_stat(minutes, "spread_bps", mean, 1)
+            row[f"spread_std_{lbl}"] = win_stat(minutes, "spread_bps", std)
+            row[f"impact_mean_{lbl}"] = win_stat(
+                minutes, "_impact",
+                lambda v: mean(v), 1) if True else None
+        # impact 均值（_impact = 两边 impact 的均值，L1 行内现算）
+        imp = ((row["impact_bid_bps_per_btc"] + row["impact_ask_bps_per_btc"]) / 2
+               if row.get("impact_bid_bps_per_btc") is not None
+               and row.get("impact_ask_bps_per_btc") is not None else None)
+        for lbl, minutes in (("5m", 5), ("15m", 15)):
+            vals = [((r["impact_bid_bps_per_btc"] + r["impact_ask_bps_per_btc"]) / 2)
+                    for _, r in self._win(ct, minutes)
+                    if r.get("impact_bid_bps_per_btc") is not None
+                    and r.get("impact_ask_bps_per_btc") is not None]
+            row[f"impact_mean_{lbl}"] = mean(vals) if len(vals) >= 1 else None
+        row["obi_z_5m"] = ((row["obi_total"] - row["obi_mean_5m"]) / row["obi_std_5m"]
+                           if row.get("obi_std_5m") else None)
+        row["obi_z_15m"] = ((row["obi_total"] - row["obi_mean_15m"]) / row["obi_std_15m"]
+                            if row.get("obi_std_15m") else None)
+        row["spread_z_15m"] = ((row["spread_bps"] - row["spread_mean_15m"])
+                               / row["spread_std_15m"]
+                               if row.get("spread_std_15m") else None)
+        # 波动档
+        def med_absret(minutes):
+            vals = []
+            i = 0
+            while i * MS_MIN <= minutes * MS_MIN:
+                r = self.ret(ct - i * MS_MIN)
+                if r is not None:
+                    vals.append(abs(r))
+                i += 1
+            return statistics.median(vals) if vals else None
+        m7 = med_absret(KEEP_DAYS * 1440 - 1)     # shift(1)：窗口到 ct-1min
+        m60 = med_absret(60)
+        row["vol_med_7d_bps"] = m7
+        row["vol_med_60m_bps"] = m60
+        row["vol_ratio"] = (m60 / m7 if (m7 and m60) else None)
+        ratio = row["vol_ratio"]
+        if ratio is None:
+            row["vol_bucket"] = None
+        else:
+            bkt = len(VOL_MULTS)
+            for i in range(len(VOL_MULTS) - 1, -1, -1):
+                if ratio < VOL_MULTS[i]:
+                    bkt = i
+            row["vol_bucket"] = bkt
+        row["ret_vol_norm"] = (ret / m7 if (ret is not None and m7) else None)
+        return row
+
+
+# ---------------- 特征装配 + WS 管线 ----------------
+class ObFeed:
+    """双市场盘口 WS + um K 线 WS；K 线收盘事件驱动特征生成。
+
+    callback(ct, feat_dict, ws_close) 在 WS 线程内调用（feat_dict 全量 185+ 列，
+    含 ob_f_/ob_s_ 前缀与跨所列；调用方按模型 feats 顺序取列）。
+    """
+
+    def __init__(self, cb, seed_csv: Path | None = SEED_CSV):
+        self.cb = cb
+        self.books = {
+            "f": Book("fut", FUT_DEPTH_REST, FUT_DEPTH_WS),
+            "s": Book("spot", SPOT_DEPTH_REST, SPOT_DEPTH_WS),
+        }
+        self.roll = {"f": Roller("f"), "s": Roller("s")}
+        self.last_vec = None
+        self.last_ct = None
+        self.ws_close = None
+        self.closed_map = {}                 # ct -> close（近期收盘K线，供 WS 结算）
+        if seed_csv and seed_csv.exists():
+            try:
+                self._seed(seed_csv)
+            except Exception as e:
+                log(f"seed 失败（忽略，滚动特征将冷启动）: {e}")
+
+    def _seed(self, path):
+        n = 0
+        with open(path, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                ct = int(r["close_time"])
+                for p, k in (("f", "f_mid"), ("s", "s_mid")):
+                    v = float(r[k]) if r.get(k) else None
+                    if v:
+                        self.roll[p].mids[ct] = v
+                n += 1
+        log(f"seed mids: {n} 分钟（σ/波动中位数基准已回填）")
+
+    # ---- 特征装配 ----
+    def _snapshot_row(self, key, ct):
+        book = self.books[key]
+        roll = self.roll[key]
+        sigma = roll.sigma(ct)
+        row = l1_row(book, sigma)
+        if row is None:
+            row = {"missing": 1}
+        row = roll.l2(ct, row)
+        roll.store(ct, row)
+        return row
+
+    def build(self, ct):
+        fr = self._snapshot_row("f", ct)
+        sr = self._snapshot_row("s", ct)
+        vec = {}
+        for pref, row in (("ob_f_", fr), ("ob_s_", sr)):
+            for k, v in row.items():
+                vec[pref + k] = v
+        fm = vec.get("ob_f_mid")
+        sm = vec.get("ob_s_mid")
+        vec["ob_basis_bps"] = ((fm - sm) / sm * 1e4
+                               if fm is not None and sm else None)
+        fq = vec.get("ob_f_q_bid")
+        fa = vec.get("ob_f_q_ask")
+        sq = vec.get("ob_s_q_bid")
+        sa = vec.get("ob_s_q_ask")
+        vec["ob_depth_ratio_f_s"] = ((fq + fa) / (sq + sa)
+                                     if None not in (fq, fa, sq, sa) and (sq + sa) else None)
+        fs = vec.get("ob_f_spread_bps")
+        ss = vec.get("ob_s_spread_bps")
+        vec["ob_spread_ratio_f_s"] = (fs / ss if (fs is not None and ss) else None)
+        fre = vec.get("ob_f_ret_1m_bps")
+        sre = vec.get("ob_s_ret_1m_bps")
+        vec["ob_lead_f_s_bps"] = (fre - sre
+                                  if fre is not None and sre is not None else None)
+        return vec
+
+    # ---- asyncio 管线 ----
+    def start(self):
+        threading.Thread(target=self.run_forever, name="ob-feed", daemon=True).start()
+
+    def run_forever(self):
+        while True:
+            try:
+                asyncio.run(self._main())
+            except Exception as e:
+                log(f"ws loop 退出重启: {e}")
+                time.sleep(5)
+
+    async def _main(self):
+        loop = asyncio.get_event_loop()
+        import websockets
+        async def reader(url, on_msg):
+            while True:
+                try:
+                    async with websockets.connect(url, max_size=2 ** 24,
+                                                  ping_interval=20) as ws:
+                        log(f"ws 已连接: {url.split('/ws/')[-1]}")
+                        async for raw in ws:
+                            on_msg(json.loads(raw))
+                except Exception as e:
+                    log(f"ws 断开重连: {e}")
+                    await asyncio.sleep(3)
+        def depth_msg(key):
+            def h(m):
+                ev = m.get("data", m)
+                if ev.get("e") == "depthUpdate" or "b" in ev:
+                    self.books[key].apply(ev)
+            return h
+        def kline_msg(m):
+            d = m.get("data", m)
+            k = d.get("k")
+            if k and k.get("x"):
+                try:
+                    self._on_close(k)
+                except Exception as e:
+                    log(f"特征生成异常: {e}")
+        await asyncio.gather(
+            reader(self.books["f"].ws_url, depth_msg("f")),
+            reader(self.books["s"].ws_url, depth_msg("s")),
+            reader(UM_KLINE_WS, kline_msg),
+        )
+
+    def _on_close(self, k):
+        ct = int(k["t"]) + MS_MIN
+        self.closed_map[ct] = float(k["c"])
+        if len(self.closed_map) > 240:
+            for old in sorted(self.closed_map)[:-120]:
+                del self.closed_map[old]
+        if self.last_ct == ct:
+            return                     # 同一根的重复收盘推送
+        t0 = time.time()
+        vec = self.build(ct)
+        self.last_ct = ct
+        self.last_vec = vec
+        self.ws_close = float(k["c"])
+        dt_ms = (time.time() - t0) * 1000
+        if (ct // 1000) % 30 == 0:
+            log(f"bar {ct} 特征 {dt_ms:.0f}ms "
+                f"mid_f={vec.get('ob_f_mid')} mid_s={vec.get('ob_s_mid')}")
+        try:
+            self.cb(ct, vec, self.ws_close)
+        except Exception as e:
+            log(f"callback 异常: {e}")
