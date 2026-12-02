@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import deque
 
 TWO_PI = 2.0 * math.pi
@@ -72,10 +73,19 @@ class FeatureEngine:
         self.um: deque = deque(maxlen=KEEP_CLOSE)          # um 主动失衡
         self.div: deque = deque(maxlen=KEEP_CLOSE)         # um-spot 失衡差
         self.n = 0
+        self.mu = threading.RLock()     # runner 线程与 live_ws 线程并发访问保护
         self._prov = False                                  # 是否有未提交的临时行
+        self._prov_ct: int | None = None                    # 临时行 ct（防误删提交行）
 
     def feed(self, ct: int, close: float, spot_close: float,
              um_buy: float, um_sell: float, spot_buy: float, spot_sell: float) -> None:
+        with self.mu:
+            self._feed_locked(ct, close, spot_close, um_buy, um_sell,
+                              spot_buy, spot_sell)
+
+    def _feed_locked(self, ct: int, close: float, spot_close: float,
+                     um_buy: float, um_sell: float, spot_buy: float,
+                     spot_sell: float) -> None:
         prev_close = self.close[-1] if self.close else None
         if prev_close:
             self.r1.append(math.log(close / prev_close) * 1e4)
@@ -107,13 +117,24 @@ class FeatureEngine:
     def set_provisional(self, ct: int, close: float, spot_close: float,
                         um_buy: float, um_sell: float, spot_buy: float,
                         spot_sell: float) -> None:
-        if self._prov:
-            self.discard_provisional()
-        self._prov = True
-        self.feed(ct, close, spot_close, um_buy, um_sell, spot_buy, spot_sell)
+        with self.mu:
+            # 仅当最后一行确实是本临时行时才弹出；REST 已提交本 bar 时保留提交行
+            if self._prov and self.ct and self.ct[-1] == self._prov_ct:
+                self._discard_locked()
+            self._prov = True
+            self._prov_ct = ct
+            self._feed_locked(ct, close, spot_close, um_buy, um_sell,
+                              spot_buy, spot_sell)
 
     def discard_provisional(self) -> None:
+        with self.mu:
+            self._discard_locked()
+
+    def _discard_locked(self) -> None:
         if not self._prov:
+            return
+        if not self.ct or self.ct[-1] != self._prov_ct:
+            self._prov = False      # 临时行位置已被提交行覆盖，无需弹出
             return
         for d in (self.ct, self.close, self.spot_close, self.ub, self.us,
                   self.sb, self.ss, self.r1, self.basis, self.um, self.div):
@@ -126,7 +147,11 @@ class FeatureEngine:
         self._prov = False
 
     def last_features(self) -> dict:
-        """返回最新一根 bar 的全部 49 列特征（键 = meta.feats 名）。"""
+        """返回最新一根 bar 的全部 49 列特征（键 = meta.feats 名，跨线程安全）。"""
+        with self.mu:
+            return self._last_features()
+
+    def _last_features(self) -> dict:
         t = len(self.close) - 1
         c = self.close[t]
         r1 = self.r1

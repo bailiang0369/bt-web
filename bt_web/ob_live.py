@@ -11,7 +11,8 @@
 - 热身：seed/mids.csv（bn_hisdata 近 8 天 mid 序列）回填 σ 与波动中位数基准
 
 开单：um K 线 WS 收盘事件（毫秒级）→ 立即快照两所盘口 → 特征 → 集成预测。
-锚价 = WS 收盘价（真实可成交价）。结算走 REST 最终价（engine._Runner.settle_due）。
+锚价 = WS 收盘价（真实可成交价）。结算 WS 优先（closed_map），REST 兜底在
+engine 的结算看门狗线程（30s 轮询）里做，不阻塞 WS 事件循环。
 """
 import asyncio
 import csv
@@ -21,8 +22,6 @@ import statistics
 import threading
 import time
 from pathlib import Path
-
-import requests
 
 MS_MIN = 60_000
 BIN_EDGES = (1.0, 2.0, 4.0, 8.0)      # vol8：距离/σ 的倍数边界（v0..v4）
@@ -36,6 +35,8 @@ VOL_MULTS = (0.8, 1.0, 1.25, 1.6, 2.0)
 BAND_FRAC = 0.003                     # ±0.3% band，与训练 band 一致
 KEEP_DAYS = 8                         # 滚动历史保留天数
 SEED_CSV = Path(__file__).resolve().parent.parent / "seed" / "mids.csv"
+PERSIST_PATH = Path(__file__).resolve().parent.parent / "seed" / "mids_live.json"
+PERSIST_EVERY_S = 1800                # mids 周期落盘（重启后 σ/波动中位数不冷启动）
 
 FUT_DEPTH_REST = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000"
 FUT_DEPTH_WS = "wss://fstream.binance.com/public/ws/btcusdt@depth@100ms"
@@ -44,11 +45,16 @@ SPOT_DEPTH_WS = "wss://stream.binance.com:9443/ws/btcusdt@depth@100ms"
 UM_KLINE_WS = "wss://fstream.binance.com/market/ws/btcusdt@kline_1m"
 
 
+LOG_ROTATE_BYTES = 10 * 1024 * 1024
+
+
 def log(msg):
     print(f"[ob_live] {msg}", flush=True)
     try:
         p = Path(__file__).resolve().parent.parent / "logs" / "ob_live.log"
         p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > LOG_ROTATE_BYTES:
+            p.replace(p.with_name(p.name + ".1"))     # 超 10MB 轮转，防无限增长
         with open(p, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%m-%d %H:%M:%S', time.gmtime())} {msg}\n")
     except Exception:
@@ -67,14 +73,21 @@ class Book:
         self.asks = {}
         self.last_u = None
         self.ready = False
+        self.chain_ok = False        # 快照后是否已建立严格增量链
         self.buf = []                # 未同步期间缓冲的事件（快照成功后回放）
         self.last_sync_try = 0.0
 
     def try_sync(self):
-        """REST 快照同步（60s 退避，418/429 时 120s）。成功后回放缓冲事件。"""
+        """REST 快照同步（60s 退避，418/429 退 10 分钟）。成功后回放缓冲事件。"""
         if time.time() - self.last_sync_try < 60:
             return
         self.last_sync_try = time.time()
+        try:
+            import requests          # 延迟导入：缺 requests 只影响本所盘口，不拖垮进程
+        except ImportError:
+            log(f"[{self.name}] requests 未安装，depth 快照同步不可用")
+            self.last_sync_try = time.time() + 300
+            return
         try:
             r = requests.get(self.rest_url, timeout=10)
             if r.status_code in (418, 429):
@@ -89,10 +102,12 @@ class Book:
                 self.asks[float(px)] = float(q)
             self.last_u = int(d["lastUpdateId"])
             self.ready = True
-            log(f"[{self.name}] depth 同步 ok last_u={self.last_u} 回放缓冲 {len(self.buf)}")
-            for ev in self.buf:
-                if not self._apply_ev(ev):
+            self.chain_ok = False
+            log(f"[{self.name}] depth 同步 ok last_u={self.last_u}，回放缓冲 {len(self.buf)}")
+            for ev in list(self.buf):
+                if not self.ready:
                     break
+                self._apply_ev(ev)
             self.buf = []
         except Exception as e:
             log(f"[{self.name}] depth 同步失败: {e}")
@@ -101,8 +116,8 @@ class Book:
         """未同步 → 缓冲+按退避同步；已同步 → 应用事件。断档返回 False。"""
         if not self.ready:
             self.buf.append(ev)
-            if len(self.buf) > 5000:
-                del self.buf[:2500]
+            if len(self.buf) > 20000:
+                del self.buf[:10000]
             self.try_sync()
             return False
         if not self._apply_ev(ev):
@@ -111,18 +126,26 @@ class Book:
         return True
 
     def _apply_ev(self, ev):
-        pu = ev.get("pu")
-        if pu is not None:                      # 合约事件：pu 链条校验
-            if pu != self.last_u:
+        """币安标准同步算法：过时事件跳过；快照后首条允许跨越重叠；之后严格链校验。"""
+        u = int(ev["u"])
+        if u <= self.last_u:
+            return True                          # 整条已包含在快照里，跳过
+        U = int(ev.get("U", 0))
+        if self.chain_ok:
+            pu = ev.get("pu")
+            if pu is not None and pu != self.last_u:
                 self.ready = False
-                self.need_sync = True
                 log(f"[{self.name}] pu 链断档（{pu} != {self.last_u}），重新同步")
                 return False
-        else:                                   # 现货事件：U 连续性校验
-            if int(ev["U"]) > self.last_u + 1:
+            if pu is None and U != self.last_u + 1:
                 self.ready = False
-                self.need_sync = True
                 log(f"[{self.name}] U 断档，重新同步")
+                return False
+        else:
+            # 快照后的第一条：允许与快照重叠，但不允许缺口
+            if U > self.last_u + 1:
+                self.ready = False
+                log(f"[{self.name}] 快照后缺口（首事件 U={U} > {self.last_u + 1}），重新同步")
                 return False
         for px, q in ev.get("b", []):
             px, q = float(px), float(q)
@@ -136,7 +159,8 @@ class Book:
                 self.asks[px] = q
             else:
                 self.asks.pop(px, None)
-        self.last_u = int(ev["u"])
+        self.last_u = u
+        self.chain_ok = True
         return True
 
     def snapshot(self):
@@ -255,16 +279,21 @@ class Roller:
         self.mids = {}          # ct -> mid（仅 L1 存在的分钟）
         self.rows = {}          # ct -> L1 dict（缺失分钟存 {"missing":1}）
         self.sigma_hist = []    # 已算出的 sigma（用于空窗兜底中位数）
+        self.mid_seq = []       # [(ct, mid)] 升序（行窗口 σ 取「之前最近 31 个」用）
 
     def store(self, ct, row):
         self.rows[ct] = row
         if row.get("mid") is not None:
+            if ct not in self.mids:
+                self.mid_seq.append((ct, row["mid"]))
             self.mids[ct] = row["mid"]
         cutoff = ct - KEEP_DAYS * 86_400_000
         for old in [k for k in self.rows if k < cutoff]:
             del self.rows[old]
         for old in [k for k in self.mids if k < cutoff]:
             del self.mids[old]
+        while self.mid_seq and self.mid_seq[0][0] < cutoff:
+            self.mid_seq.pop(0)
 
     def ret(self, ct):
         """1m 收益（pct_change 口径，bps）；本分钟或上一分钟缺 L1 → None。"""
@@ -275,15 +304,24 @@ class Roller:
         return (a / b - 1) * 1e4
 
     def sigma(self, ct):
-        """σ = 过去 30 个 1m 对数收益 std（shift(1)：窗口 [ct-30m, ct-60s]）。"""
-        rs = []
-        for i in range(30):
-            m1 = self.mids.get(ct - (i + 1) * MS_MIN)
-            m0 = self.mids.get(ct - (i + 2) * MS_MIN)
-            if m1 is None or m0 is None:
+        """σ = 之前最近 31 个存在的 mid 的 30 个对数收益样本 std（行窗口口径）。
+
+        对齐训练侧 ob_features._sigma_from_mid：rolling_std(30).shift(1) 是
+        **行窗口**（跨缺口的相邻存在行照算收益，当前行 mid 不参与，防前视）；
+        序列开头不足 31 个 mid 时用 sigma_hist 中位数兜底（参照端填全月中位数，
+        仅影响启动段，PARITY 报告单独量化）。"""
+        prev = []
+        for j in range(len(self.mid_seq) - 1, -1, -1):
+            c, m = self.mid_seq[j]
+            if c >= ct:
                 continue
-            rs.append(math.log(m1 / m0) * 1e4)
-        if len(rs) >= SIGMA_WINDOW - 2:      # 允许极少量缺口（对齐 polars 缺口容忍）
+            prev.append(m)
+            if len(prev) >= SIGMA_WINDOW + 1:
+                break
+        prev.reverse()
+        if len(prev) >= SIGMA_WINDOW + 1:
+            rs = [math.log(prev[i + 1] / prev[i]) * 1e4
+                  for i in range(SIGMA_WINDOW)]
             s = statistics.stdev(rs)
         else:
             s = (statistics.median(self.sigma_hist[-500:])
@@ -372,18 +410,18 @@ class Roller:
         row["spread_z_15m"] = ((row["spread_bps"] - row["spread_mean_15m"])
                                / row["spread_std_15m"]
                                if row.get("spread_std_15m") else None)
-        # 波动档
-        def med_absret(minutes):
+        # 波动档（窗口闭合语义对齐 polars rolling 默认 (t-period, t]：含当前行）
+        def med_absret(minutes, start=0):
             vals = []
-            i = 0
+            i = start
             while i * MS_MIN <= minutes * MS_MIN:
                 r = self.ret(ct - i * MS_MIN)
                 if r is not None:
                     vals.append(abs(r))
                 i += 1
             return statistics.median(vals) if vals else None
-        m7 = med_absret(KEEP_DAYS * 1440 - 1)     # shift(1)：窗口到 ct-1min
-        m60 = med_absret(60)
+        m7 = med_absret(KEEP_DAYS * 1440, start=1)   # shift(1)：窗口 (t-1-7d, t-1]
+        m60 = med_absret(59)                          # (t-60m, t] 含本分钟 ret
         row["vol_med_7d_bps"] = m7
         row["vol_med_60m_bps"] = m60
         row["vol_ratio"] = (m60 / m7 if (m7 and m60) else None)
@@ -419,39 +457,80 @@ class ObFeed:
         self.last_ct = None
         self.ws_close = None
         self.closed_map = {}                 # ct -> close（近期收盘K线，供 WS 结算）
+        self._last_persist = 0.0
         if seed_csv and seed_csv.exists():
             try:
                 self._seed(seed_csv)
             except Exception as e:
                 log(f"seed 失败（忽略，滚动特征将冷启动）: {e}")
+        if PERSIST_PATH.exists():
+            try:
+                self._load_persist()      # 上次运行的 mids 快照（比 seed 新）
+            except Exception as e:
+                log(f"mids_live.json 加载失败（忽略）: {e}")
 
     def _seed(self, path):
         n = 0
+        filled = 0
         with open(path, encoding="utf-8") as f:
             for r in csv.DictReader(f):
                 ct = int(r["close_time"])
-                for p, k in (("f", "f_mid"), ("s", "s_mid")):
+                for p, k in (("f", "ob_f_mid"), ("s", "ob_s_mid")):
                     v = float(r[k]) if r.get(k) else None
                     if v:
                         self.roll[p].mids[ct] = v
+                        filled += 1
                 n += 1
-        log(f"seed mids: {n} 分钟（σ/波动中位数基准已回填）")
+        for roll in self.roll.values():
+            roll.mid_seq = sorted(roll.mids.items())
+        log(f"seed mids: {n} 分钟，实际回填 {filled} 条（σ/波动中位数基准）")
+
+    def _load_persist(self):
+        """恢复上次落盘的 mids 快照：重启后 σ / vol_med_7d 立即有近期数据。"""
+        d = json.loads(PERSIST_PATH.read_text(encoding="utf-8"))
+        n = 0
+        for k, ms in d.get("mids", {}).items():
+            roll = self.roll.get(k)
+            if roll is None:
+                continue
+            for ct, v in ms.items():
+                roll.mids[int(ct)] = float(v)
+                n += 1
+        log(f"mids_live 恢复 {n} 条（落盘时刻 {d.get('saved_ms')}）")
+        for roll in self.roll.values():
+            roll.mid_seq = sorted(roll.mids.items())
+
+    def _persist(self):
+        cutoff = time.time() * 1000 - KEEP_DAYS * 86_400_000
+        mids = {k: {str(ct): v for ct, v in roll.mids.items() if ct >= cutoff}
+                for k, roll in self.roll.items()}
+        tmp = PERSIST_PATH.with_name(PERSIST_PATH.name + ".tmp")
+        tmp.write_text(json.dumps({"saved_ms": int(time.time() * 1000), "mids": mids}),
+                       encoding="utf-8")
+        tmp.replace(PERSIST_PATH)       # 原子替换，避免写一半被读坏
 
     # ---- 特征装配 ----
-    def _snapshot_row(self, key, ct):
+    def _snapshot_row(self, key, ct, sigma=None):
         book = self.books[key]
         roll = self.roll[key]
-        sigma = roll.sigma(ct)
+        if sigma is None:
+            sigma = roll.sigma(ct)      # σ 先算（当前行 mid 不参与，对齐 shift(1)）
         row = l1_row(book, sigma)
         if row is None:
             row = {"missing": 1}
+        else:
+            # 本分钟 mid 提前入库：l2 的 ret(ct) 与 m60 需要它
+            # （与训练侧 reindex 后 pct_change 语义一致；σ 已算完，无前视）
+            roll.mids[ct] = row["mid"]
         row = roll.l2(ct, row)
         roll.store(ct, row)
         return row
 
-    def build(self, ct):
-        fr = self._snapshot_row("f", ct)
-        sr = self._snapshot_row("s", ct)
+    def build(self, ct, sigma_map=None):
+        fr = self._snapshot_row(
+            "f", ct, sigma_map.get(("f", ct)) if sigma_map else None)
+        sr = self._snapshot_row(
+            "s", ct, sigma_map.get(("s", ct)) if sigma_map else None)
         vec = {}
         for pref, row in (("ob_f_", fr), ("ob_s_", sr)):
             for k, v in row.items():
@@ -542,3 +621,9 @@ class ObFeed:
             self.cb(ct, vec, self.ws_close)
         except Exception as e:
             log(f"callback 异常: {e}")
+        if time.time() - self._last_persist >= PERSIST_EVERY_S:
+            self._last_persist = time.time()
+            try:
+                self._persist()          # mids 定期落盘（重启不冷启动）
+            except Exception as e:
+                log(f"mids 持久化失败: {e}")

@@ -57,6 +57,25 @@ def to_row(um: list, sp: list) -> tuple | None:
             float(sp[9]), float(sp[5]) - float(sp[9]))
 
 
+_BAR_CACHE: dict = {}             # symbol -> (fetch_ms, um_rows, sp_rows)
+_BAR_LOCK = threading.Lock()
+BAR_TTL_MS = 30_000               # 同一 symbol 每分钟只拉一次（多 runner 共享）
+
+
+def fetch_recent_bars(symbol: str):
+    """最近 3 根 1m K 线原始行（um + spot）；30s 窗口内同 symbol 共享一次请求。"""
+    now = int(time.time() * 1000)
+    with _BAR_LOCK:
+        hit = _BAR_CACHE.get(symbol)
+        if hit and now - hit[0] < BAR_TTL_MS:
+            return hit[1], hit[2]
+    um = fetch_klines(FAPI, "/fapi/v1/klines", symbol, None, 3)
+    sp = fetch_klines(SPOT_API, "/api/v3/klines", symbol, None, 3)
+    with _BAR_LOCK:
+        _BAR_CACHE[symbol] = (now, um, sp)
+    return um, sp
+
+
 def _recompute_stats(state: dict, cfg_id: str):
     """由 state 里的 history 重算统计行与滚动胜率曲线（Engine 与 _Runner 共用）。"""
     st = state["configs"][cfg_id]
@@ -205,7 +224,8 @@ class Engine:
                     SPOT_API + "/api/v3/ticker/price?symbols="
                     + urllib.parse.quote('["BTCUSDT","ETHUSDT"]'), timeout=10).read())
                 fu = json.loads(urllib.request.urlopen(
-                    FAPI + "/fapi/v1/ticker/price", timeout=10).read())
+                    FAPI + "/fapi/v1/ticker/price?symbols="
+                    + urllib.parse.quote('["BTCUSDT","ETHUSDT"]'), timeout=10).read())
                 spot = {x["symbol"]: float(x["price"]) for x in sp}
                 fut = {x["symbol"]: float(x["price"]) for x in fu}
                 with self.lock:
@@ -238,6 +258,8 @@ class _Runner:
         self.last_entry_ms = max([q["bar_close_ms"] for q in self.open_pos] + [0])
         self.seen: set[int] = set()
         self._fed_cts: set[int] = set()   # 已喂入特征引擎的 close_time（防重复喂）
+        self.settle_lock = threading.Lock()   # settle_due 同时被 cb / 看门狗调用
+        self._last_expired_log = 0            # 过期日志节流（1 小时一条）
 
     # ---------- state helpers ----------
     def st(self) -> dict:
@@ -250,6 +272,26 @@ class _Runner:
     def jlog(self, rec: dict):
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _gate_reason(self, ct: int, p: float) -> str | None:
+        """开单闸门（kline / ob 共用，口径单一来源）：返回拒绝原因，None = 通过。
+
+        顺序：交易日过滤 → 有效期 → 阈值 → 冷却 → 槽位。"""
+        c = self.c
+        wd = dt.datetime.fromtimestamp(ct / 1000, dt.timezone.utc).weekday() + 1
+        if c.days_mode == "workday" and wd > 5:
+            return "day_filter"
+        if c.days_mode == "weekend" and wd < 6:
+            return "day_filter"
+        if int(time.time() * 1000) >= c.valid_until:
+            return "expired"
+        if abs(p - 0.5) < c.thr:
+            return "below_thr"
+        if ct - self.last_entry_ms < c.cooldown_min * MS_MIN:
+            return "cooldown"
+        if len(self.open_pos) >= c.slots:
+            return "no_slot"
+        return None
 
     # ---------- 数据 ----------
     def warm_up(self):
@@ -300,8 +342,9 @@ class _Runner:
     def append_bar(self, bar_close_ms: int):
         """增量拉 bar 并喂入特征引擎。只喂 close_time <= bar_close_ms 的完整 bar，
         forming bar 绝不入缓冲区（会污染滚动窗口）。"""
-        self.raw_um += fetch_klines(FAPI, "/fapi/v1/klines", self.c.symbol, None, 3)
-        self.raw_sp += fetch_klines(SPOT_API, "/api/v3/klines", self.c.symbol, None, 3)
+        um_rows, sp_rows = fetch_recent_bars(self.c.symbol)   # 同 symbol 多 runner 共享
+        self.raw_um += um_rows
+        self.raw_sp += sp_rows
         self.raw_um = self.raw_um[-ROLL_BARS:]
         self.raw_sp = self.raw_sp[-ROLL_BARS:]
         sp_map = {int(r[0]): r for r in self.raw_sp[-10:]}
@@ -376,24 +419,18 @@ class _Runner:
                 self.put(last_bar_close_ms=bar_close_ms, p=p, dir=direction,
                          signal=abs(p - 0.5) >= c.thr, status="running")
 
-                # 5) 闸门（交易日过滤：workday=UTC Mon-Fri，weekend=Sat/Sun）
-                wd = dt.datetime.fromtimestamp(bar_close_ms / 1000, dt.timezone.utc).weekday() + 1
-                if c.days_mode == "workday" and wd > 5:
-                    continue
-                if c.days_mode == "weekend" and wd < 6:
-                    continue
-                if now_ms >= c.valid_until:
+                # 5) 闸门（交易日/有效期/阈值/冷却/槽位，与 ObRunner 共用 _gate_reason）
+                reason = self._gate_reason(bar_close_ms, p)
+                if reason == "expired":
                     self.put(status="expired")
-                    log(f"[{c.id}] 模型过有效期（{c.valid_until}），拒绝开新单")
-                    time.sleep(300)
-                    continue
-                if abs(p - 0.5) < c.thr:
-                    continue
-                ok_cd = bar_close_ms - self.last_entry_ms >= c.cooldown_min * MS_MIN
-                ok_slot = len(self.open_pos) < c.slots
-                if not ok_cd or not ok_slot:
+                    if now_ms - self._last_expired_log > 3_600_000:
+                        self._last_expired_log = now_ms
+                        log(f"[{c.id}] 模型过有效期（{c.valid_until}），拒绝开新单")
+                    continue        # 不再 sleep(300)，保证循环顶部结算不被拖延
+                if reason in ("cooldown", "no_slot"):
                     self.jlog({"type": "reject", "bar_close_ms": bar_close_ms, "p": p,
-                               "reason": "cooldown" if not ok_cd else "no_slot"})
+                               "reason": reason})
+                if reason:
                     continue
 
                 # 6) paper 开单：锚价优先用 WS 推流的 K 线收盘价（毫秒级，真实可成交价），
@@ -437,7 +474,26 @@ class _Runner:
         src = getattr(self, "feed", None) or getattr(self, "live_thread", None)
         return getattr(src, "closed_map", None) or {}
 
-    def settle_due(self, now_ms: int):
+    def _settle_watchdog(self):
+        """独立结算轮询（30s）：不依赖各自的数据事件，WS 断线时持仓也能按期结算。"""
+        while True:
+            time.sleep(30)
+            try:
+                self.settle_due(int(time.time() * 1000))
+            except Exception as e:
+                log(f"[{self.c.id}] 结算看门狗异常: {e!r}")
+
+    def settle_due(self, now_ms: int, rest_fallback: bool = True) -> None:
+        """结算到期持仓。rest_fallback=False 时只走 WS 表（cb 路径防阻塞），
+        REST 兜底交给看门狗线程。同一时刻只允许一个线程在结算。"""
+        if not self.settle_lock.acquire(blocking=False):
+            return                      # 已有线程在结算（cb / 看门狗），本轮跳过
+        try:
+            self._settle_due(now_ms, rest_fallback)
+        finally:
+            self.settle_lock.release()
+
+    def _settle_due(self, now_ms: int, rest_fallback: bool) -> None:
         c = self.c
         cm = self._closed_map()
         for pos in [q for q in self.open_pos if now_ms >= q["settle_due_ms"]]:
@@ -475,12 +531,15 @@ class _Runner:
                 self.open_pos.remove(pos)
                 continue
             # ---- REST 兜底（WS 表里没有该 bar：一般是重启后） ----
+            if not rest_fallback:
+                continue        # cb 路径不做 REST（防阻塞 WS 循环），交给看门狗线程
             settle_open = settle_ct - MS_MIN                    # 结算 bar 的 open_time
             anchor_open = pos["bar_close_ms"] - MS_MIN          # 锚定 bar 的 open_time
             rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, c.horizon + 1)
             if rows and rows[-1][0] == settle_open and rows[0][0] == anchor_open:
                 anchor_final = float(rows[0][4])
-                if pos["anchor"] != anchor_final:
+                # WS 锚价（真实成交口径）不被 REST 覆盖；REST 临时锚才按最终价修正
+                if pos.get("anchor_src") != "ws" and pos["anchor"] != anchor_final:
                     pos["anchor_raw"] = pos["anchor"]   # 开单时刻的临时价，留档
                     pos["anchor"] = anchor_final
                 settle_close = float(rows[-1][4])
@@ -516,17 +575,29 @@ class ObRunner(_Runner):
     """订单簿模型 runner（h3ob）：ob_live 特征管线驱动，复用结算/账本/闸门。
 
     开单锚价 = um K 线 WS 收盘价（与特征同一事件，毫秒级真实成交价）；
-    结算复用 settle_due（REST 最终价，口径与回测一致）。
+    结算 WS 优先（closed_map），REST 兜底走独立看门狗线程（30s 轮询）。
     """
 
     def run(self):
         c = self.c
         self.put(status="running")
+        # 结算看门狗：独立线程 30s 轮询（持仓结算不再依赖 kline WS 收盘事件；
+        # REST 兜底也只在这里做，避免阻塞 WS 事件循环）
+        threading.Thread(target=self._settle_watchdog, name=f"settle-{c.id}",
+                         daemon=True).start()
+        try:
+            import websockets  # noqa: F401
+        except ImportError:
+            self.put(status="error",
+                     note="websockets 未安装，订单簿管线不可用")
+            log(f"[{c.id}] websockets 未安装，订单簿管线停用（结算看门狗仍运行）")
+            while True:
+                time.sleep(300)
 
         def cb(ct, vec, ws_close):
             try:
                 now_ms = int(time.time() * 1000)
-                self.settle_due(now_ms)          # 到期持仓先补结算
+                self.settle_due(now_ms, rest_fallback=False)   # WS 快结算，REST 交看门狗
                 if vec.get("ob_f_mid") is None:
                     return                       # 合约盘口未就绪，不发预测不开单
                 # None（空桶 vwap 等）→ NaN：与训练侧 polars null→NaN 一致，树按默认方向走
@@ -541,23 +612,18 @@ class ObRunner(_Runner):
                     self.st()["live"] = {"p": p, "dir": direction,
                                          "signal": abs(p - 0.5) >= c.thr,
                                          "px": ws_close, "ct": ct}
-                # 闸门（与 kline runner 同口径）
-                wd = dt.datetime.fromtimestamp(ct / 1000, dt.timezone.utc).weekday() + 1
-                if c.days_mode == "workday" and wd > 5:
-                    return
-                if c.days_mode == "weekend" and wd < 6:
-                    return
-                if now_ms >= c.valid_until:
+                # 闸门（与 kline runner 共用 _gate_reason，口径单一来源）
+                reason = self._gate_reason(ct, p)
+                if reason == "expired":
                     self.put(status="expired")
-                    log(f"[{c.id}] 模型过有效期，拒绝开新单")
+                    if now_ms - self._last_expired_log > 3_600_000:
+                        self._last_expired_log = now_ms
+                        log(f"[{c.id}] 模型过有效期，拒绝开新单")
                     return
-                if abs(p - 0.5) < c.thr:
-                    return
-                ok_cd = ct - self.last_entry_ms >= c.cooldown_min * MS_MIN
-                ok_slot = len(self.open_pos) < c.slots
-                if not ok_cd or not ok_slot:
+                if reason in ("cooldown", "no_slot"):
                     self.jlog({"type": "reject", "bar_close_ms": ct, "p": p,
-                               "reason": "cooldown" if not ok_cd else "no_slot"})
+                               "reason": reason})
+                if reason:
                     return
                 t_submit = int(time.time() * 1000)
                 pos = dict(bar_close_ms=ct, anchor=ws_close, anchor_src="ws",

@@ -165,7 +165,7 @@ function buildCard(st){
       <span class="badge warn" id="open-${st.id}" style="display:none;cursor:default">持仓 0</span>
       <span class="badge" id="wrbtn-${st.id}" style="cursor:pointer">胜率曲线</span>
     </div>`;
-  div.querySelector("#wrbtn-"+st.id).onclick = () => openModal(st.id, st.roll);
+  div.querySelector("#wrbtn-"+st.id).onclick = () => openModal(st.id, st.roll, st.payout);
   return div;
 }
 
@@ -191,6 +191,10 @@ function updateCard(st){
   $("sig-"+id).style.display = st.signal ? "" : "none";
   $("lrow-"+id).style.opacity = dayActive ? "" : ".35";
 
+  // 阈值（不依赖 live 数据，始终显示）
+  const thr = $("thr-"+id), tt = st.thr == null ? "--" : st.thr.toFixed(4);
+  if (thr.textContent !== tt) thr.textContent = tt;
+
   // 实时（WS/轮询 forming bar）
   const lv = st.live;
   if (lv && lv.p != null){
@@ -198,8 +202,6 @@ function updateCard(st){
     if (lp.textContent !== pv){ lp.textContent = pv; lp.className = "live_p " + DIR_CLS(lv.dir); }
     const ld = $("ldir-"+id), dt2 = DIR_TXT(lv.dir);
     if (ld.textContent !== dt2){ ld.textContent = dt2; ld.className = "kv " + DIR_CLS(lv.dir); }
-    const thr = $("thr-"+id), tt = st.thr.toFixed(4);
-    if (thr.textContent !== tt) thr.textContent = tt;
     $("fill-"+id).style.width = Math.min(100, Math.abs(lv.p-0.5)*200) + "%";
   }
 
@@ -221,29 +223,34 @@ function updateCard(st){
 
 // ---------- 胜率曲线：按钮弹出层 ----------
 let modalCfg = null;   // 当前弹层展示的 config id
-function drawCurve(canvas, roll){
+function drawCurve(canvas, roll, payout){
+  const balance = payout ? 1/(1+payout) : 0.544;   // 平衡线 = 1/(1+赔率)
   const ctx = canvas.getContext("2d");
   const W = canvas.width = canvas.clientWidth * devicePixelRatio;
   const H = canvas.height = canvas.clientHeight * devicePixelRatio;
   ctx.clearRect(0,0,W,H);
   ctx.fillStyle="#8b95a5"; ctx.font=`${11*devicePixelRatio}px sans-serif`;
-  ctx.fillText("滚动20单胜率（金线=平衡线 54.4%）", 8*devicePixelRatio, 14*devicePixelRatio);
+  ctx.fillText(`滚动20单胜率（金线=平衡线 ${(100*balance).toFixed(2)}%）`, 8*devicePixelRatio, 14*devicePixelRatio);
   if(!roll || roll.length < 2) return;
   const x0 = roll[0].i, x1 = roll[roll.length-1].i, pad = 10*devicePixelRatio;
   const X = i => pad + (i-x0)/(Math.max(1,x1-x0)) * (W-2*pad);
-  const Y = v => H - pad - (v-0.3)/(0.9-0.3) * (H-2*pad);
+  // Y 轴按数据自适应（基准 0.3~0.9，wr 超出则扩展），防 100% 胜率被裁剪出画布
+  let lo = 0.3, hi = 0.9;
+  roll.forEach(r => { if (r.wr < lo) lo = r.wr; if (r.wr > hi) hi = r.wr; });
+  lo = Math.max(0, lo - 0.03); hi = Math.min(1.05, hi + 0.03);
+  const Y = v => H - pad - (v-lo)/(hi-lo) * (H-2*pad);
   ctx.strokeStyle="#e8b339"; ctx.setLineDash([4,4]); ctx.beginPath();
-  ctx.moveTo(pad,Y(0.544)); ctx.lineTo(W-pad,Y(0.544)); ctx.stroke(); ctx.setLineDash([]);
+  ctx.moveTo(pad,Y(balance)); ctx.lineTo(W-pad,Y(balance)); ctx.stroke(); ctx.setLineDash([]);
   ctx.strokeStyle="#4a8fd4"; ctx.lineWidth=1.5*devicePixelRatio; ctx.beginPath();
   roll.forEach((r,k)=> k?ctx.lineTo(X(r.i),Y(r.wr)):ctx.moveTo(X(r.i),Y(r.wr)));
   ctx.stroke();
 }
 
-function openModal(cfgId, roll){
+function openModal(cfgId, roll, payout){
   modalCfg = cfgId;
   $("modal-title").textContent = document.querySelector("#card-"+cfgId+" .name").textContent + " · 滚动胜率";
   $("modal").style.display = "flex";
-  drawCurve($("modal-cv"), roll);
+  drawCurve($("modal-cv"), roll, payout);
 }
 function closeModal(){ modalCfg = null; $("modal").style.display = "none"; }
 
@@ -259,7 +266,7 @@ async function tick(){
       const box = $(c.symbol==="ETHUSDT" ? "cards-eth" : "cards-btc");
       if (!built[c.id]){ built[c.id] = true; box.appendChild(buildCard(c)); }
       if (c.status !== "pending") updateCard(c);
-      if (modalCfg === c.id) drawCurve($("modal-cv"), c.roll);   // 弹层打开时跟随刷新
+      if (modalCfg === c.id) drawCurve($("modal-cv"), c.roll, c.payout);   // 弹层打开时跟随刷新
     });
     renderAllHist(st);
     $("foot").textContent =
@@ -272,8 +279,8 @@ let histSigPrev = null;
 function renderAllHist(st){
   const rows = [], openRows = [];
   Object.values(st.configs||{}).forEach(c => {
-    (c.history||[]).forEach(h => rows.push({cfg:c.label, ...h}));
-    (c.open||[]).forEach(o => openRows.push({cfg:c.label, ...o}));
+    (c.history||[]).forEach(h => rows.push({cfg:c.label, horizon:c.horizon, ...h}));
+    (c.open||[]).forEach(o => openRows.push({cfg:c.label, horizon:c.horizon, ...o}));
   });
   rows.sort((a,b)=>b.open_ms-a.open_ms);   // 按下单时间倒序（结算顺序≠下单顺序）
   openRows.sort((a,b)=>b.bar_close_ms-a.bar_close_ms);
@@ -291,7 +298,7 @@ function renderAllHist(st){
   $("allopen").innerHTML = openRows.length ? `
     <table><tr><th>开单时间</th><th>模型</th><th>方向</th><th>锚定价</th><th>预测p</th><th>到期结算</th></tr>
     ${openRows.map(o=>`<tr><td>${fmtT(o.bar_close_ms)}</td><td>${o.cfg}</td><td>${DIR(o.dir)}</td>
-      <td>${fmtP(o.anchor)}</td><td>${o.p.toFixed(4)}</td><td>${fmtT(o.bar_close_ms + (parseInt((o.cfg.match(/→(\d+)m/)||[0,0])[1])*60000))}</td></tr>`).join("")}
+      <td>${fmtP(o.anchor)}</td><td>${o.p==null?"--":o.p.toFixed(4)}</td><td>${fmtT(o.bar_close_ms + (o.horizon||0)*60000)}</td></tr>`).join("")}
     </table>` : "";
   $("allhist").innerHTML = rows.length ? `
     <table><tr><th>下单时间</th><th>模型</th><th>方向</th><th>开单价</th><th>结算价</th><th>结果</th></tr>

@@ -9,12 +9,24 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript",
         ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml"}
+
+
+def _clean(x):
+    """递归把 NaN/Inf 替换为 None（allow_nan=False 的兜底，防 /api/state 整体 500）。"""
+    if isinstance(x, float):
+        return None if (math.isnan(x) or math.isinf(x)) else x
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_clean(v) for v in x]
+    return x
 
 
 def start_server(state: dict, lock: threading.Lock, port: int,
@@ -35,8 +47,12 @@ def start_server(state: dict, lock: threading.Lock, port: int,
             path = self.path.split("?", 1)[0]
             if path == "/api/state":
                 with lock:
-                    snap = json.dumps(state, ensure_ascii=False, allow_nan=False,
-                                      default=float)
+                    try:
+                        snap = json.dumps(state, ensure_ascii=False, allow_nan=False,
+                                          default=float)
+                    except (ValueError, TypeError):
+                        snap = json.dumps(_clean(state), ensure_ascii=False,
+                                          allow_nan=False, default=float)
                 self._send(200, snap.encode("utf-8"),
                            "application/json; charset=utf-8")
                 return
