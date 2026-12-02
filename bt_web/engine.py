@@ -436,8 +436,9 @@ class _Runner:
             # 用**最终价**（币安合约K线收盘后会事后修正，开单时刻 +2s 取的是临时价，
             # 结算时锚定bar早已定稿，与回放/图表口径一致）。
             settle_open = pos["bar_close_ms"] + (c.horizon - 1) * MS_MIN
+            anchor_open = pos["bar_close_ms"] - MS_MIN          # 信号 bar 的 open_time
             rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, c.horizon + 1)
-            if rows and rows[-1][0] == settle_open and rows[0][0] == pos["bar_close_ms"]:
+            if rows and rows[-1][0] == settle_open and rows[0][0] == anchor_open:
                 anchor_final = float(rows[0][4])
                 if pos["anchor"] != anchor_final:
                     pos["anchor_raw"] = pos["anchor"]   # 开单时刻的临时价，留档
@@ -466,4 +467,6 @@ class _Runner:
                     f"settle={settle_close:.2f} → {'WIN' if pos['win'] else 'LOSS'}")
                 self.open_pos.remove(pos)
             else:
+                got = (f"{len(rows)}根" + (f" {rows[0][0]}..{rows[-1][0]}" if rows else "空"))
+                log(f"[{c.id}] 结算重试 bar={pos['bar_close_ms']} 取数{got}（30s后再试）")
                 pos["settle_due_ms"] += 30_000
