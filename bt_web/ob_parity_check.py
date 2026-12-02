@@ -252,7 +252,7 @@ def main() -> None:
                    pl.col("mid").first().alias("mid")))
         bid = agg.filter(pl.col("key") < 8).group_by("bucket").agg(
             pl.col("q_sum").sum().alias("qb"), pl.col("n").sum().alias("nb"))
-        v0 = (agg.filter(pl.col("key") % 8 == 0)
+        v0 = (agg.filter((pl.col("key") % 8 == 0) & (pl.col("key") < 8))
               .with_columns(((pl.col("qx") / pl.col("q_sum") - pl.col("mid"))
                              / pl.col("mid") * 1e4).alias("vw0"))
               .select("bucket", "vw0"))
