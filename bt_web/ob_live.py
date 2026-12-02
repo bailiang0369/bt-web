@@ -185,7 +185,6 @@ class Book:
         asks = [(p, q) for p, q in self.asks.items() if lo <= p <= hi and q > 0]
         if not bids or not asks:
             return None
-        spread_bps = (ba - bb) / mid * 1e4
         return mid, spread_bps, bids, asks
 
 

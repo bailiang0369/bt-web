@@ -3,25 +3,36 @@
 
 窗口：2026-11 最后 4 天（close_time ∈ [11-27 00:00, 12-01 00:00)，5760 分钟）。
 
+锚定原则（v3）：mid / spread / σ 全部直接取自 **发布 L1**（ob-features-vol8）——
+它们就是被比较目标的生产值（ob_mid 为 f64，spread/σ 为 f32）。live 重放的唯一
+变量 = 纯 Python 聚合逻辑本身（l1_row 分箱聚合 + Roller 滚动），不含任何数据
+源歧义。
+
+必须剔除的行（报告并从门禁排除）：
+  1. 缺分钟行（ob_f_mid null）：live 缺分钟行滚动列为 None，参照为滚动值；
+     live 从不在缺分钟行上出预测，无业务影响。
+  2. 歧义副本行：源端小时文件在 :59 重叠，同一 bucket 在日包里有两份 band 行
+     （mid 表同 bucket 也有两行）。两副本 q/最优价不同的 bucket，生产端
+     unique(keep="any") 的选取不可复现（实测 2026-11-30 约 0.3% 分钟，两副本
+     甚至可拼出交叉盘）。此类分钟在训练数据里本身就是「混合副本」产物，
+     live 不可能也不需要复现。
+
 对比内容
 --------
-B) 参照复现（harness 自检）：ob-features-vol8 发布的 L1 → _reindex/build_l2/_cross
-   vs ob-dataset-vol8 发布的最终 185 列。应逐位为 0 差异（同代码同输入），
-   差异非 0 说明 harness 的参照装配与生产不一致，先修 harness。
-A) 特征重放（主门禁）：data-2026-11 日包 band+mid（fut+spot）→ bt_web.ob_live
-   （Book/l1_row/Roller/build）逐分钟重放 vs 发布最终 185 列。
-   - Mode A：σ 用参照 _sigma_from_mid(f64) 注入 —— 隔离 L1 聚合逻辑差异；
-   - Mode B：σ 用 live Roller 自产（行窗口口径）—— 量化剩余差异。
-   发布端特征为 float32，理论下限 ~1e-7 相对差；判据放宽到 1e-5。
-C) 端到端：两套特征分别喂 h3ob 5 seeds（bt_web.lgb_txt）→ Δp 分布 +
-   阈值闸门翻单数（模型层的业务影响）。
+B) 参照复现（harness 自检，诊断性）：发布 L1 → _reindex/build_l2/_cross vs
+   发布最终 185 列。已知残留：rv/std 的 fp 累积差（全窗口 vs 月窗）~1e-6 级、
+   z 列经小分母放大 —— 不进门禁。
+A) 特征重放（主门禁）：data-2026-11 日包 band → bt_web.ob_live（Book/l1_row/
+   Roller/build）逐分钟重放 vs 发布最终 185 列。
+   - Mode A：σ 注入发布值 —— 隔离聚合逻辑差异；
+   - Mode B：σ 用 live Roller 自产（行窗口）—— 量化剩余差异。
+C) 端到端：两套特征分别喂 h3ob 5 seeds（bt_web.lgb_txt）→ Δp + 闸门翻单数。
 
-已知不对齐项（只影响缺分钟行自身，live 从不在缺分钟行上出预测）：
-  缺失分钟行的滚动列参照端有值（rolling 跳过 null 邻行）、live 端为 None——
-  对比时跳过 ob_f_mid 为 null 的行。
+判据（主门禁，参照端 float32 决定下限 ~1e-7）：
+  rel = |Δ|/max(1,|ref|) < 1e-5，NaN/None 位置一致 → PARITY_OK。
 
 运行：bn_bt/kaggle_launcher.py --project obparity
-（bootstrap 克隆 bn_bt + bt_web + bn_hisdata；~520MB 下载 + 约 20 分钟重放推理）
+（bootstrap 克隆 bn_bt + bt-web + bn_hisdata；~110MB 下载 + 约 10 分钟重放）
 """
 from __future__ import annotations
 
@@ -46,8 +57,7 @@ sys.path.insert(0, ROOT_HIS + "/features")   # 参照模块按 features/ 目录�
 
 DL = "https://github.com/bailiang0369/bn_hisdata/releases/download"
 MONTH = "2026-11"
-DAYS = [f"2026-11-{d:02d}" for d in range(26, 31)]       # band 日包（对比窗 + 热身）
-ALL_DAYS = [f"2026-11-{d:02d}" for d in range(1, 31)]    # mid 日包（σ 全月）
+DAYS = [f"2026-11-{d:02d}" for d in range(26, 31)]   # band 日包（对比窗 + 热身）
 DATA = Path("/tmp/obp")
 MS_MIN = 60_000
 COMPARE_MS = 4 * 86_400_000
@@ -57,6 +67,7 @@ REPLAY_FROM = T0C - 16 * MS_MIN         # 重放起点（15m 窗口 + 1 分钟�
 REL_TOL = 1e-5
 
 MODELS = Path(ROOT_BN) / "paper_models" / "h3ob"
+EXCH = {"f": "binance_futures", "s": "binance_spot"}
 
 
 def log(msg: str) -> None:
@@ -74,45 +85,32 @@ def download(url: str, dest: Path) -> Path:
 
 
 def fetch_data():
-    """下载并解压日包（全部 30 天取 mid，最后 5 天再取 band）+ 3 个参照 parquet。"""
-    jobs = []
-    for d in ALL_DAYS:
-        jobs.append((f"{DL}/data-{MONTH}/{d}.zip", DATA / "zip" / f"{d}.zip"))
-    for ex in ("binance_futures", "binance_spot"):
-        jobs.append((f"{DL}/ob-features-vol8/ob_features_{ex}_{MONTH}.parquet",
-                     DATA / f"ob_features_{ex}_{MONTH}.parquet"))
+    """下载 5 个日包（band）+ 2 个发布 L1 + 1 个发布 final，约 110MB。"""
+    jobs = [(f"{DL}/data-{MONTH}/{d}.zip", DATA / "zip" / f"{d}.zip") for d in DAYS]
+    jobs += [(f"{DL}/ob-features-vol8/ob_features_{ex}_{MONTH}.parquet",
+              DATA / f"ob_features_{ex}_{MONTH}.parquet")
+             for ex in EXCH.values()]
     jobs.append((f"{DL}/ob-dataset-vol8/ob_BTCUSDT_{MONTH}.parquet",
                  DATA / f"ob_BTCUSDT_{MONTH}.parquet"))
 
-    def _one(job):
-        url, dest = job
-        if not dest.exists():
-            download(url, dest)
-        return dest.name
-
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for name in pool.map(_one, jobs):
+        for name in pool.map(lambda j: (download(*j), j[1].name)[1], jobs):
             log(f"downloaded {name}")
 
-    for d in ALL_DAYS:
-        zp = DATA / "zip" / f"{d}.zip"
+    for d in DAYS:
         out = DATA / "day" / d
-        if (out / "binance_futures_minute_band_mid.parquet").exists():
+        if (out / "binance_futures_minute_band.parquet").exists():
             continue
         out.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(zp) as z:
-            if d in DAYS:                      # 对比窗：band + mid 全解
-                z.extractall(out)
-            else:                              # 其余天：只要 mid
-                for m in z.namelist():
-                    if m.endswith("minute_band_mid.parquet"):
-                        z.extract(m, out)
+        with zipfile.ZipFile(DATA / "zip" / f"{d}.zip") as z:
+            for m in z.namelist():
+                if m.endswith("minute_band.parquet"):    # 只要 band（mid 不再需要）
+                    z.extract(m, out)
         log(f"extracted {d}")
 
 
 def main() -> None:
     import polars as pl
-    from ob_features import build_l1, _sigma_from_mid
     from ob_rolling import build_l2, _reindex
     from build_ob_dataset import _cross, _prefix
     from bt_web.ob_live import ObFeed, Book
@@ -121,140 +119,140 @@ def main() -> None:
     fetch_data()
 
     day_dir = lambda d: DATA / "day" / d
-    band_fut = [str(day_dir(d) / "binance_futures_minute_band.parquet") for d in DAYS]
-    band_spot = [str(day_dir(d) / "binance_spot_minute_band.parquet") for d in DAYS]
-    mid_fut = [str(day_dir(d) / "binance_futures_minute_band_mid.parquet")
-               for d in ALL_DAYS]
-    mid_spot = [str(day_dir(d) / "binance_spot_minute_band_mid.parquet")
-                for d in ALL_DAYS]
-    l1_fut_p = DATA / f"ob_features_binance_futures_{MONTH}.parquet"
-    l1_spot_p = DATA / f"ob_features_binance_spot_{MONTH}.parquet"
+    l1_p = {k: DATA / f"ob_features_{ex}_{MONTH}.parquet"
+            for k, ex in EXCH.items()}
     final_p = DATA / f"ob_BTCUSDT_{MONTH}.parquet"
 
-    # ---------- B) 参照复现：released L1 → L2/cross vs released final ----------
+    # ---------- B) 参照复现（诊断性，不进门禁） ----------
     log("== B) 参照复现 ==")
-    l1_f = pl.read_parquet(l1_fut_p).sort("close_time").unique(
-        subset=["close_time"], keep="last")
-    l1_s = pl.read_parquet(l1_spot_p).sort("close_time").unique(
-        subset=["close_time"], keep="last")
-    fut_df = _prefix(build_l2(_reindex(l1_f)), "ob_f_")
-    spot_df = _prefix(build_l2(_reindex(l1_s)), "ob_s_")
+    l1_raw = {}
+    for k in EXCH:
+        l1_raw[k] = pl.read_parquet(l1_p[k]).sort("close_time").unique(
+            subset=["close_time"], keep="last")
+    fut_df = _prefix(build_l2(_reindex(l1_raw["f"])), "ob_f_")
+    spot_df = _prefix(build_l2(_reindex(l1_raw["s"])), "ob_s_")
     cross = _cross(fut_df, spot_df).filter(
         (pl.col("close_time") >= T0C) & (pl.col("close_time") < MONTH_END))
     final = pl.read_parquet(final_p).filter(
         (pl.col("close_time") >= T0C) & (pl.col("close_time") < MONTH_END))
-    b_max, b_cols = compare_frames(cross, final, "复现")
-    log(f"复现: {b_cols}/{len(final.columns) - 1} 列存在差异, max_rel={b_max:.3e}")
+    b_max, b_bad = compare_frames(cross, final, "复现")
+    log(f"复现: {b_bad}/184 列有差异, max_rel={b_max:.3e}"
+        f"（rv/std fp 累积差与 z 放大属已知，不进门禁）")
+
+    # ---------- 锚定表 + 歧义检测（全部来自发布 L1） ----------
+    anchor = {}       # (key, ct) -> (mid, spread_bps, sigma_bps)
+    mids_seed = {}    # key -> {ct: mid}（REPLAY_FROM 之前的热身）
+    for k in EXCH:
+        for r in l1_raw[k].iter_rows(named=True):
+            ct = int(r["close_time"])
+            if r["ob_mid"] is None:
+                continue
+            anchor[(k, ct)] = (float(r["ob_mid"]), float(r["ob_spread_bps"]),
+                               float(r["ob_sigma_bps"]))
+            if ct < REPLAY_FROM:
+                mids_seed.setdefault(k, {})[ct] = float(r["ob_mid"])
+        log(f"锚定[{k}]: {sum(1 for kk in anchor if kk[0] == k)} 分钟")
+
+    # 歧义副本检测：日包 band 中 (bucket, side, px) 重复且 q 不一致 → 该 bucket
+    # 生产端 unique(keep="any") 的选取不可复现，从门禁剔除。
+    ambiguous_ct: set[int] = set()
+    for d in DAYS:
+        day_lo = int(datetime.strptime(d, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc).timestamp() * 1000)
+        for ex in EXCH.values():
+            dup = (pl.scan_parquet(str(day_dir(d) /
+                    f"{ex}_minute_band.parquet"))
+                   .filter((pl.col("bucket") >= day_lo) &
+                           (pl.col("bucket") < day_lo + 86_400_000))
+                   .group_by(["bucket", "side", "px"])
+                   .agg(pl.len().alias("c"),
+                        pl.col("q").min().alias("qmin"),
+                        pl.col("q").max().alias("qmax"))
+                   .filter((pl.col("c") > 1) & (pl.col("qmin") != pl.col("qmax")))
+                   .select("bucket").unique().collect())
+            for r in dup.to_dicts():
+                ambiguous_ct.add(int(r["bucket"]) + MS_MIN)
+    log(f"歧义副本分钟（全月检测窗内）: {len(ambiguous_ct)}")
 
     # ---------- A) live 重放 ----------
     log("== A) live 重放 ==")
-    # σ（f64，全月 mid 表，参照公式）——Mode A 注入
-    mid_f = (pl.concat([pl.read_parquet(p) for p in mid_fut])
-             .unique(subset=["bucket"], keep="any").sort("bucket"))
-    mid_s = (pl.concat([pl.read_parquet(p) for p in mid_spot])
-             .unique(subset=["bucket"], keep="any").sort("bucket"))
-    sig_f = {int(r["bucket"]) + MS_MIN: float(r["sigma"])
-             for r in _sigma_from_mid(mid_f).iter_rows(named=True)}
-    sig_s = {int(r["bucket"]) + MS_MIN: float(r["sigma"])
-             for r in _sigma_from_mid(mid_s).iter_rows(named=True)}
-    sigma_map = {}
-    for ct, v in sig_f.items():
-        sigma_map[("f", ct)] = v
-    for ct, v in sig_s.items():
-        sigma_map[("s", ct)] = v
-
-    # mid/spread 锚定表（训练口径的权威值来自 mid 表；book 最优价重算在
-    # 少数重建伪影分钟上与 mid 表不一致 —— 实测 2026-11-30 futures 5/1464 分钟，
-    # mid 差最大 4.95、spread 差 1.64bps）。live 实时路径的盘口最优价即真实
-    # 最优价，锚定仅用于重放对齐。
-    mid_map = {}
-    for key, ms in (("f", mid_f), ("s", mid_s)):
-        for r in ms.iter_rows(named=True):
-            m, sp = float(r["mid"]), float(r["spread"])
-            mid_map[(key, int(r["bucket"]) + MS_MIN)] = (m, sp / m * 1e4)
-
-    # mids 热身（released L1 的 ob_mid，f64）：REPLAY_FROM 之前的整月
-    mids_f = {int(r["close_time"]): float(r["ob_mid"])
-              for r in l1_f.iter_rows(named=True) if r["ob_mid"] is not None}
-    mids_s = {int(r["close_time"]): float(r["ob_mid"])
-              for r in l1_s.iter_rows(named=True) if r["ob_mid"] is not None}
 
     def make_feed():
         feed = ObFeed(lambda *a: None, seed_csv=None)
-        feed.books = {"f": Book("fut", "", ""), "s": Book("spot", "", "")}
-        for key, ms in (("f", mids_f), ("s", mids_s)):
-            roll = feed.roll[key]
-            roll.mids.update({ct: m for ct, m in ms.items() if ct < REPLAY_FROM})
+        feed.books = {k: Book(EXCH[k], "", "") for k in EXCH}
+        for k in EXCH:
+            roll = feed.roll[k]
+            roll.mids.update(mids_seed.get(k, {}))
             roll.mid_seq = sorted(roll.mids.items())
         return feed
 
-    feedA = make_feed()      # Mode A：σ 注入
+    feedA = make_feed()      # Mode A：σ 注入发布值
     feedB = make_feed()      # Mode B：live 自产 σ
 
     vecA: dict = {}
     vecB: dict = {}
+    sigma_map = {kk: v[2] for kk, v in anchor.items()}   # Mode A 的 σ 注入表
     t_replay = time.time()
-    warm: dict = {}          # 跨日 warmup：bucket → 行（生产按 [D, D+1) 切天，
-                             # 前一天 23:59 的桶归属前一天文件，恰好作次日首分钟输入）
-    for di, d in enumerate(DAYS):
+    warm: dict = {}          # 跨日 warmup：bucket → 行（生产按 [D, D+1) 切天）
+    for d in DAYS:
         day_lo = int(datetime.strptime(d, "%Y-%m-%d").replace(
             tzinfo=timezone.utc).timestamp() * 1000)
         day_hi = day_lo + 86_400_000
         lo_ct = max(day_lo, REPLAY_FROM)
-        # band → 每分钟 bid/ask 字典（按 (bucket, side, px) 去重，对齐 _scan_band；
-        # 只加载归属当天的桶 [day_lo, day_hi)，与生产切天逻辑一致）
         band = {}
-        for ex, key in (("futures", "f"), ("spot", "s")):
-            b = (pl.scan_parquet(str(day_dir(d) /
-                    f"binance_{ex}_minute_band.parquet"))
+        for k, ex in EXCH.items():
+            b = (pl.scan_parquet(str(day_dir(d) / f"{ex}_minute_band.parquet"))
                  .filter((pl.col("bucket") >= day_lo) & (pl.col("bucket") < day_hi))
                  .unique(subset=["bucket", "side", "px"], keep="any")
                  .collect())
             for r in b.iter_rows(named=True):
-                bucket = int(r["bucket"])
-                d1 = band.setdefault(bucket, {"f": None, "s": None})
-                if d1[key] is None:
-                    d1[key] = ({}, {})
+                d1 = band.setdefault(int(r["bucket"]), {kk: None for kk in EXCH})
+                if d1[k] is None:
+                    d1[k] = ({}, {})
                 px, q = float(r["px"]), float(r["q"])
-                (d1[key][0] if r["side"] == "bid" else d1[key][1])[px] = q
+                (d1[k][0] if r["side"] == "bid" else d1[k][1])[px] = q
         warm[day_hi - MS_MIN] = band.get(day_hi - MS_MIN)
         for ct in range(lo_ct, min(day_hi, MONTH_END), MS_MIN):
             bucket = ct - MS_MIN
             snap = band.get(bucket) or warm.get(bucket)
-            for key in ("f", "s"):
-                rows = (snap or {}).get(key)
-                am = mid_map.get((key, ct))
+            for k in EXCH:
+                rows = (snap or {}).get(k)
+                am = anchor.get((k, ct))
                 for fd in (feedA, feedB):
-                    book = fd.books[key]
+                    book = fd.books[k]
                     if rows:
                         book.bids, book.asks, book.ready = rows[0], rows[1], True
                     else:
                         book.bids, book.asks, book.ready = {}, {}, False
-                    book.anchor_mid, book.anchor_spread_bps = \
-                        am if am else (None, None)
+                    if am:
+                        book.anchor_mid, book.anchor_spread_bps = am[0], am[1]
+                    else:
+                        book.anchor_mid = None
+                        book.anchor_spread_bps = None
             vecA[ct] = feedA.build(ct, sigma_map=sigma_map)
             vecB[ct] = feedB.build(ct)
         log(f"replayed {d} ({time.time() - t_replay:.0f}s)")
         del band
 
     # ---------- A) 对比 ----------
-    log("== A) 对比（跳过 ob_f_mid 为 null 的缺分钟行）==")
+    log("== A) 对比（缺分钟行与歧义副本行剔除）==")
     ref_rows = {int(r["close_time"]): r
-                for r in final.iter_rows(named=True) if r["ob_f_mid"] is not None}
+                for r in final.iter_rows(named=True)
+                if r["ob_f_mid"] is not None
+                and int(r["close_time"]) not in ambiguous_ct}
     cols = [c for c in final.columns if c != "close_time"]
     # z 三族列剔除出主门禁：z = (x - mean) / std，std 可为任意小正数，
     # 参照端 float32 与 live float64 的累积噪声经小分母放大后 rel 不可用；
-    # 其分子/分母组件列（obi_total/obi_mean/obi_std/spread_bps/spread_mean/
-    # spread_std）均在主门禁逐位对比中，z 单独报告绝对差分布。
-    Z_COLS = sorted({f"ob_{p}_{n}" for p in ("f_", "s_")
+    # 其分子/分母组件列均在主门禁逐位对比中，z 单独报告绝对差分布。
+    z_cols = sorted({f"ob_{p}_{n}" for p in ("f", "s")
                      for n in ("obi_z_5m", "obi_z_15m", "spread_z_15m")})
-    main_cols = [c for c in cols if c not in Z_COLS]
+    main_cols = [c for c in cols if c not in z_cols]
     a_max, a_bad = compare_map(vecA, ref_rows, main_cols, "ModeA")
-    log(f"ModeA(σ=参照): {a_bad}/{len(main_cols)} 列超阈, max_rel={a_max:.3e}")
-    zrep(vecA, ref_rows, Z_COLS, "ModeA")
+    log(f"ModeA(σ=发布值): {a_bad}/{len(main_cols)} 列超阈, max_rel={a_max:.3e}")
+    zrep(vecA, ref_rows, z_cols, "ModeA")
     b2_max, b2_bad = compare_map(vecB, ref_rows, main_cols, "ModeB")
     log(f"ModeB(σ=live): {b2_bad}/{len(main_cols)} 列超阈, max_rel={b2_max:.3e}")
-    zrep(vecB, ref_rows, Z_COLS, "ModeB")
+    zrep(vecB, ref_rows, z_cols, "ModeB")
 
     # ---------- C) 端到端 p ----------
     log("== C) h3ob 端到端 ==")
@@ -287,7 +285,7 @@ def main() -> None:
     log("=" * 60)
     log("PARITY_OK" if a_bad == 0 else
         f"PARITY_FAIL (ModeA {a_bad} 列超阈 {REL_TOL:g}; "
-        f"复现差异 {b_max:.1e} — 复现非 0 先查 harness)")
+        f"剔除歧义行 {len(ambiguous_ct) if ambiguous_ct else 0})")
     log("=" * 60)
 
 
@@ -296,8 +294,7 @@ def _rel(a: float, b: float) -> float:
 
 
 def compare_frames(lf, ref, tag):
-    """B) 复现检查：两个 polars DataFrame 按 close_time 对齐逐列比。"""
-    import polars as pl
+    """B) 复现检查：两个 polars DataFrame 按 close_time 对齐逐列比（诊断性）。"""
     cols = [c for c in ref.columns if c != "close_time"]
     a = {int(r["close_time"]): r for r in lf.to_dicts()}
     b = {int(r["close_time"]): r for r in ref.to_dicts()}
@@ -345,7 +342,6 @@ def zrep(vec_map, ref_rows, z_cols, tag):
 def compare_map(vec_map, ref_rows, cols, tag):
     """A) live 特征 dict vs 参照行 dict，逐列统计。"""
     worst, bad = 0.0, []
-    stats = []
     for col in cols:
         m, nan_diff, n = 0.0, 0, 0
         for ct, row in ref_rows.items():
@@ -364,7 +360,6 @@ def compare_map(vec_map, ref_rows, cols, tag):
             m = max(m, _rel(float(va), float(vb)))
         if nan_diff:
             m = max(m, float("inf"))
-        stats.append((col, m, nan_diff, n))
         if m > REL_TOL or math.isinf(m):
             bad.append((col, m, nan_diff))
         worst = max(worst, m if not math.isinf(m) else 1.0)
