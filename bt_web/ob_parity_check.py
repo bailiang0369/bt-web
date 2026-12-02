@@ -219,9 +219,9 @@ def main() -> None:
     _fp = str(day_dir(_d) / "binance_futures_minute_band.parquet")
     _sch = pl.scan_parquet(_fp).collect_schema()
     log(f"band dtypes: { {k: str(v) for k, v in _sch.items()} }")
-    sig = pl.DataFrame(
-        {"bucket": [ct - MS_MIN for (kk, ct) in anchor if kk == "f"],
-         "sigma": [v[2] for (kk, ct) in anchor if kk == "f"]})
+    sig = pl.DataFrame({
+        "bucket": [ct - MS_MIN for (kk, ct), _ in anchor.items() if kk == "f"],
+        "sigma": [v[2] for (kk, _), v in anchor.items() if kk == "f"]})
     ref_day = {int(r["close_time"]): r for r in l1_raw["f"].iter_rows(named=True)
                if _t0 <= int(r["close_time"]) < _t0 + 86_400_000}
 
@@ -273,8 +273,8 @@ def main() -> None:
         log(f"  [{tag}] vs 发布L1: " +
             " ".join(f"{k}={v:.3e}" for k, v in rels.items()))
 
-    _spot(False, "native(f32)")
-    _spot(True, "px→f64")
+    _spot(False, "native(q f32)")
+    _spot(True, "q→f64")
     log("== A) live 重放 ==")
 
     def make_feed():
