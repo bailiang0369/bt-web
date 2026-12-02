@@ -392,8 +392,14 @@ class _Runner:
                                "reason": "cooldown" if not ok_cd else "no_slot"})
                     continue
 
-                # 6) paper 开单：锚价 = 信号 bar um close；记指数 close 对账
+                # 6) paper 开单：锚价优先用 WS 推流的 K 线收盘价（毫秒级，真实可成交价），
+                #    WS 断线/未收到收盘事件时才退回 REST 喂进引擎的 close
                 anchor = self.eng.close[-1]
+                anchor_src = "rest"
+                ws_c = getattr(self.live_thread, "closed_um", None) if self.live_thread else None
+                if ws_c and ws_c["ct"] == bar_close_ms:
+                    anchor = ws_c["close"]
+                    anchor_src = "ws"
                 try:
                     idx = json.loads(urllib.request.urlopen(
                         f"{FAPI}/fapi/v1/indexPriceKlines?symbol={c.symbol}"
@@ -402,7 +408,8 @@ class _Runner:
                 except Exception:
                     idx_close = float("nan")
                 t_submit = int(time.time() * 1000)
-                pos = dict(bar_close_ms=bar_close_ms, anchor=anchor, index_close=idx_close,
+                pos = dict(bar_close_ms=bar_close_ms, anchor=anchor, anchor_src=anchor_src,
+                           index_close=idx_close,
                            dir=direction, p=p, thr=c.thr, symbol=c.symbol,
                            submit_ms=t_submit, latency_ms=t_submit - bar_close_ms,
                            ms_data=t_data - bar_close_ms, ms_feat=t_feat - t_data,
