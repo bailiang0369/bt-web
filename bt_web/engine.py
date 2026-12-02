@@ -425,18 +425,27 @@ class _Runner:
         c = self.c
         for pos in [q for q in self.open_pos if now_ms >= q["settle_due_ms"]]:
             # 回测口径 close[t]→close[t+H]：结算 bar close_time = bar_close_ms + H*60s，
-            # 其 open_time = bar_close_ms + (H-1)*60s。endTime 语义 inclusive，limit=1 恰取该 bar。
+            # 其 open_time = bar_close_ms + (H-1)*60s。一次拉 [锚定bar .. 结算bar] 全段，
+            # 用**最终价**（币安合约K线收盘后会事后修正，开单时刻 +2s 取的是临时价，
+            # 结算时锚定bar早已定稿，与回放/图表口径一致）。
             settle_open = pos["bar_close_ms"] + (c.horizon - 1) * MS_MIN
-            rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, 1)
-            if rows and rows[-1][0] == settle_open:
+            rows = fetch_klines(FAPI, "/fapi/v1/klines", c.symbol, settle_open, c.horizon + 1)
+            if rows and rows[-1][0] == settle_open and rows[0][0] == pos["bar_close_ms"]:
+                anchor_final = float(rows[0][4])
+                if pos["anchor"] != anchor_final:
+                    pos["anchor_raw"] = pos["anchor"]   # 开单时刻的临时价，留档
+                    pos["anchor"] = anchor_final
                 settle_close = float(rows[-1][4])
                 pos["win"] = ((settle_close > pos["anchor"]) if pos["dir"] == 1
                               else (settle_close < pos["anchor"]))
                 pos["settle_ms"] = int(time.time() * 1000)
                 pos["settle_close"] = settle_close
-                self.jlog({"type": "settle", **{k: pos[k] for k in (
+                rec = {"type": "settle", **{k: pos[k] for k in (
                     "bar_close_ms", "anchor", "dir", "p", "thr", "submit_ms",
-                    "latency_ms", "settle_ms", "settle_close", "win")}})
+                    "latency_ms", "settle_ms", "settle_close", "win")}}
+                if "anchor_raw" in pos:
+                    rec["anchor_raw"] = pos["anchor_raw"]
+                self.jlog(rec)
                 with self.lock:
                     self.st()["history"].append({
                         "open_ms": pos["bar_close_ms"], "dir": pos["dir"], "p": pos["p"],
