@@ -305,12 +305,14 @@ class Roller:
             self.mid_seq.pop(0)
 
     def ret(self, ct):
-        """1m 收益（pct_change 口径，bps）；本分钟或上一分钟缺 L1 → None。"""
+        """1m 收益（pct_change 口径，bps）；本分钟或上一分钟缺 L1 → None。
+
+        公式 (a-b)/b 与 polars pct_change 逐位一致（a/b-1 在末位 ulp 上不同）。"""
         a = self.mids.get(ct)
         b = self.mids.get(ct - MS_MIN)
         if a is None or b is None:
             return None
-        return (a / b - 1) * 1e4
+        return (a - b) / b * 1e4
 
     def sigma(self, ct):
         """σ = 之前最近 31 个存在的 mid 的 30 个对数收益样本 std（行窗口口径）。
@@ -353,6 +355,10 @@ class Roller:
         """在 L1 行上补差分/滚动/z/波动档特征（键名无前缀，与 ob_f_/ob_s_ 拼接）。"""
         ret = self.ret(ct)
         row["ret_1m_bps"] = ret
+        # 当前行提前入 rows：_win 的窗口 (t-w, t] 必须含本分钟
+        # （对齐 polars rolling(period) 的右闭窗口；此前 rows[ct] 在 store 时才
+        #   写入，导致 rv/obi_mean/std/spread_std/impact_mean 全部漏掉当前行）
+        self.rows[ct] = row
         prev = self.rows.get(ct - MS_MIN) or {}
         prev5 = self.rows.get(ct - 5 * MS_MIN) or {}
         if row.get("missing"):
@@ -399,9 +405,6 @@ class Roller:
             row[f"obi_std_{lbl}"] = win_stat(minutes, "obi_total", std)
             row[f"spread_mean_{lbl}"] = win_stat(minutes, "spread_bps", mean, 1)
             row[f"spread_std_{lbl}"] = win_stat(minutes, "spread_bps", std)
-            row[f"impact_mean_{lbl}"] = win_stat(
-                minutes, "_impact",
-                lambda v: mean(v), 1) if True else None
         # impact 均值（_impact = 两边 impact 的均值，L1 行内现算）
         imp = ((row["impact_bid_bps_per_btc"] + row["impact_ask_bps_per_btc"]) / 2
                if row.get("impact_bid_bps_per_btc") is not None
@@ -429,7 +432,8 @@ class Roller:
                     vals.append(abs(r))
                 i += 1
             return statistics.median(vals) if vals else None
-        m7 = med_absret(KEEP_DAYS * 1440, start=1)   # shift(1)：窗口 (t-1-7d, t-1]
+        m7 = med_absret(7 * 1440, start=1)   # shift(1)：窗口 (t-1-7d, t-1]
+        # 训练侧 period="7d" = 10080 分钟；KEEP_DAYS=8 只是留存上限，窗口必须 7d
         m60 = med_absret(59)                          # (t-60m, t] 含本分钟 ret
         row["vol_med_7d_bps"] = m7
         row["vol_med_60m_bps"] = m60

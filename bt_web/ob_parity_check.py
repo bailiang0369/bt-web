@@ -172,7 +172,25 @@ def main() -> None:
                    .select("bucket").unique().collect())
             for r in dup.to_dicts():
                 ambiguous_ct.add(int(r["bucket"]) + MS_MIN)
+            # 两副本 mid 不一致 → d_bps/分箱同样不可复现
+            dupm = (pl.scan_parquet(str(day_dir(d) /
+                     f"{ex}_minute_band.parquet"))
+                    .filter((pl.col("bucket") >= day_lo) &
+                            (pl.col("bucket") < day_lo + 86_400_000))
+                    .group_by("bucket")
+                    .agg(pl.col("mid").n_unique().alias("nm"))
+                    .filter(pl.col("nm") > 1)
+                    .select("bucket").unique().collect())
+            for r in dupm.to_dicts():
+                ambiguous_ct.add(int(r["bucket"]) + MS_MIN)
     log(f"歧义副本分钟（全月检测窗内）: {len(ambiguous_ct)}")
+    # 污染向前传播：歧义分钟的 q/mid 会进入后续 ≤15 分钟的 shift/diff/滚动窗
+    # （ddepth_5m=shift(5)、obi/dspread_1m=shift(1)、15m 窗右闭 → amb+15 仍含 amb）
+    amb_block: set[int] = set()
+    for a in ambiguous_ct:
+        for i in range(16):
+            amb_block.add(a + i * MS_MIN)
+    log(f"剔除行数（歧义 + 后 15 分钟污染带）: {len(amb_block)}")
 
     # ---------- A) live 重放 ----------
     log("== A) live 重放 ==")
@@ -235,11 +253,27 @@ def main() -> None:
         del band
 
     # ---------- A) 对比 ----------
+    log("== A0) L1 截面对比（live l1_row vs 发布 L1，隔离聚合层）==")
+    for k in EXCH:
+        pref = f"ob_{k}_"
+        l1_cols = sorted(c[3:] for c in l1_raw[k].columns
+                         if c.startswith("ob_") and c != "ob_mid")
+        ref_l1 = {}
+        for r in l1_raw[k].iter_rows(named=True):
+            ct = int(r["close_time"])
+            if ct < REPLAY_FROM or ct in amb_block or r["ob_mid"] is None:
+                continue
+            ref_l1[ct] = {c: r["ob_" + c] for c in l1_cols}
+        live_l1 = {ct: {c: v.get(pref + c) for c in l1_cols}
+                   for ct, v in vecA.items() if ct in ref_l1}
+        a0_max, a0_bad = compare_map(live_l1, ref_l1, l1_cols, f"A0[{k}]")
+        log(f"A0[{k}]: {a0_bad}/{len(l1_cols)} L1 列超阈, max_rel={a0_max:.3e}")
+
     log("== A) 对比（缺分钟行与歧义副本行剔除）==")
     ref_rows = {int(r["close_time"]): r
                 for r in final.iter_rows(named=True)
                 if r["ob_f_mid"] is not None
-                and int(r["close_time"]) not in ambiguous_ct}
+                and int(r["close_time"]) not in amb_block}
     cols = [c for c in final.columns if c != "close_time"]
     # z 三族列剔除出主门禁：z = (x - mean) / std，std 可为任意小正数，
     # 参照端 float32 与 live float64 的累积噪声经小分母放大后 rel 不可用；
@@ -285,7 +319,7 @@ def main() -> None:
     log("=" * 60)
     log("PARITY_OK" if a_bad == 0 else
         f"PARITY_FAIL (ModeA {a_bad} 列超阈 {REL_TOL:g}; "
-        f"剔除歧义行 {len(ambiguous_ct) if ambiguous_ct else 0})")
+        f"剔除污染带 {len(amb_block) if amb_block else 0} 行)")
     log("=" * 60)
 
 
