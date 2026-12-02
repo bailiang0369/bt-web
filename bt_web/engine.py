@@ -536,6 +536,11 @@ class ObRunner(_Runner):
                 direction = int(p > 0.5)
                 self.put(last_bar_close_ms=ct, p=p, dir=direction,
                          signal=abs(p - 0.5) >= c.thr, status="running")
+                with self.lock:
+                    # 前端「实时」行读 st.live（与 kline 的 live_ws 同字段）
+                    self.st()["live"] = {"p": p, "dir": direction,
+                                         "signal": abs(p - 0.5) >= c.thr,
+                                         "px": ws_close, "ct": ct}
                 # 闸门（与 kline runner 同口径）
                 wd = dt.datetime.fromtimestamp(ct / 1000, dt.timezone.utc).weekday() + 1
                 if c.days_mode == "workday" and wd > 5:
