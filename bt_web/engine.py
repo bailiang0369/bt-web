@@ -529,7 +529,9 @@ class ObRunner(_Runner):
                 self.settle_due(now_ms)          # 到期持仓先补结算
                 if vec.get("ob_f_mid") is None:
                     return                       # 合约盘口未就绪，不发预测不开单
-                x = {i: vec.get(name) for i, name in enumerate(c.feats)}
+                # None（空桶 vwap 等）→ NaN：与训练侧 polars null→NaN 一致，树按默认方向走
+                x = {i: (math.nan if vec.get(name) is None else vec.get(name))
+                     for i, name in enumerate(c.feats)}
                 p = c.ensemble.predict(x)
                 direction = int(p > 0.5)
                 self.put(last_bar_close_ms=ct, p=p, dir=direction,
