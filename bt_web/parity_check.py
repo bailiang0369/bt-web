@@ -35,12 +35,14 @@ ROOT_BN = "/tmp/bn_bt"
 sys.path.insert(0, ROOT_WEB)
 sys.path.insert(0, ROOT_BN)
 
-ROLL_BARS = 8000          # 喂入 featport 的 bar 数（窗口最大 2880，留足余量）
-COMPARE_N = 300           # 从最新往回对比多少根 bar
+ROLL_BARS = int(os.environ.get("ROLL_BARS", "8000"))
+COMPARE_N = int(os.environ.get("COMPARE_N", "300"))
+CT_FROM = os.environ.get("CT_FROM", "")      # 非空：只对比 close_time >= 该值的 bar
+MODEL = os.environ.get("MODEL", "h15wd")
 KLINE_FILES = ["BTCUSDT_1m_klines_2026.parquet", "BTCUSDT_1m_klines_2025.parquet"]
 NEEDED = ["close_time", "close", "spot_close", "um_buy_vol", "um_sell_vol",
           "spot_buy_vol", "spot_sell_vol"]
-META_PATH = os.path.join(ROOT_BN, "paper_models", "h15wd", "meta.json")
+META_PATH = os.path.join(ROOT_BN, "paper_models", MODEL, "meta.json")
 
 
 def load_bars(pl):
@@ -62,6 +64,19 @@ def load_bars(pl):
             return sel
         log(f"{name}: 仅 {df.height} 行，不足 {ROLL_BARS}")
     raise SystemExit("没有足够行的 K 线文件")
+
+
+def compare_cts(pl, feat_pl):
+    """返回参与对比的 close_time 列表（CT_FROM 过滤 + 末尾 COMPARE_N 根）。"""
+    import datetime as dt
+    import numpy as np
+    cts = feat_pl["close_time"].to_numpy()
+    if CT_FROM:
+        lo = int(dt.datetime.fromisoformat(CT_FROM).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
+        idx = np.searchsorted(cts, lo)
+        cts = cts[idx:]
+        log(f"CT_FROM={CT_FROM} 过滤后剩 {len(cts)} 根")
+    return cts[-COMPARE_N:]
 
 
 def main():
@@ -92,19 +107,21 @@ def main():
     log(f"polars 特征完成 rows={feat_pl.height} cols={len(feat_pl.columns)}")
 
     # ---------- featport 逐行特征 ----------
+    cmp_cts = compare_cts(pl, feat_pl)
+    cset = set(int(x) for x in cmp_cts)
     eng = FeatureEngine()
-    keep_from = len(rows) - COMPARE_N
     port_rows = {}
-    for i, r in enumerate(rows):
-        eng.feed(int(r["close_time"]), float(r["close"]), float(r["spot_close"]),
+    for r in rows:
+        ct = int(r["close_time"])
+        eng.feed(ct, float(r["close"]), float(r["spot_close"]),
                  float(r["um_buy_vol"]), float(r["um_sell_vol"]),
                  float(r["spot_buy_vol"]), float(r["spot_sell_vol"]))
-        if i >= keep_from:
-            port_rows[int(r["close_time"])] = eng.last_features()
-    log(f"featport 逐行特征完成（对比最后 {COMPARE_N} 根）")
+        if ct in cset:
+            port_rows[ct] = eng.last_features()
+    log(f"featport 逐行特征完成（对比 {len(cset)} 根）")
 
     # ---------- 对比 A：特征 ----------
-    pl_df_tail = feat_pl.tail(COMPARE_N)
+    pl_df_tail = feat_pl.filter(pl.col("close_time").is_in(list(cset))).sort("close_time")
     max_diff_feat = 0.0
     worst = ("", 0.0)
     nan_cnt = 0
