@@ -39,7 +39,8 @@ ROLL_BARS = int(os.environ.get("ROLL_BARS", "8000"))
 COMPARE_N = int(os.environ.get("COMPARE_N", "300"))
 CT_FROM = os.environ.get("CT_FROM", "")      # 非空：只对比 close_time >= 该值的 bar
 MODEL = os.environ.get("MODEL", "h15wd")
-KLINE_FILES = ["BTCUSDT_1m_klines_2026.parquet", "BTCUSDT_1m_klines_2025.parquet"]
+SYMBOL = os.environ.get("SYMBOL", "BTCUSDT")
+KLINE_FILES = [f"{SYMBOL}_1m_klines_2026.parquet", f"{SYMBOL}_1m_klines_2025.parquet"]
 NEEDED = ["close_time", "close", "spot_close", "um_buy_vol", "um_sell_vol",
           "spot_buy_vol", "spot_sell_vol"]
 META_PATH = os.path.join(ROOT_BN, "paper_models", MODEL, "meta.json")
