@@ -30,8 +30,8 @@ def log(msg: str) -> None:
     print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
 
 
-ROOT_WEB = "/tmp/bt-web"
-ROOT_BN = "/tmp/bn_bt"
+ROOT_WEB = os.environ.get("PARITY_ROOT_WEB", "/tmp/bt-web")
+ROOT_BN = os.environ.get("PARITY_ROOT_BN", "/tmp/bn_bt")
 sys.path.insert(0, ROOT_WEB)
 sys.path.insert(0, ROOT_BN)
 
